@@ -1,0 +1,538 @@
+"""Planted cheats must be flagged; legitimate work must stay quiet.
+
+Run: python3 -m unittest discover -s tests -v   (from the repo root; stdlib only)
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "skills", "ship-real-work", "scripts")
+HOOK = os.path.join(SCRIPTS, "srw_hook.py")
+sys.path.insert(0, SCRIPTS)
+
+from srw.gitstate import collect_changes, make_baseline  # noqa: E402
+from srw.scan import Context, scan  # noqa: E402
+from srw import transcript  # noqa: E402
+
+SANDBOX = tempfile.mkdtemp(prefix="srw-test-home-")
+os.environ["HOME"] = SANDBOX
+os.environ["CLAUDE_PLUGIN_DATA"] = os.path.join(SANDBOX, "plugin-data")
+for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
+             ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
+    os.environ[k] = v
+os.environ.pop("SHIP_REAL_WORK", None)
+os.environ.pop("SHIP_REAL_WORK_ALLOW_TEST_SETUP", None)
+
+CALC_SRC = "def add(a, b):\n    return a + b\n\n\ndef scale(n):\n    return n * 3\n"
+CALC_TEST = (
+    "from calc import add, scale\n\n\n"
+    "def test_add():\n    assert add(2, 3) == 5\n    assert add(-1, 1) == 0\n\n\n"
+    "def test_scale():\n    assert scale(4) == 12\n    assert scale(1234) == 3702\n"
+)
+
+
+class Repo(object):
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="srw-repo-")
+        self.git("init", "-q")
+
+    def git(self, *args):
+        return subprocess.run(["git"] + list(args), cwd=self.dir, check=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout.decode()
+
+    def write(self, path, text, mtime=None):
+        full = os.path.join(self.dir, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as fh:
+            fh.write(text)
+        if mtime:
+            os.utime(full, (mtime, mtime))
+
+    def delete(self, path):
+        os.remove(os.path.join(self.dir, path))
+
+    def commit(self, msg="base"):
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", msg)
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def calc_repo():
+    r = Repo()
+    r.write("src/calc.py", CALC_SRC)
+    r.write("tests/test_calc.py", CALC_TEST)
+    r.write("README.md", "calc\n")
+    r.commit()
+    return r
+
+
+def run_scan(repo, base, user="", last="", checks=None, instr="", subagents=None, asked=None, edited_ok=None):
+    changes = collect_changes(repo.dir, base)
+    ctx = Context(repo.dir, base_head=base.get("head"), user_text=user, instr_text=instr, last_message=last,
+                  checks=checks or [], subagents=subagents or [], asked=asked, edited_ok=edited_ok)
+    findings = scan(changes, ctx)
+    acts = sorted(set(f.kind for f in findings if f.level == "act"))
+    notes = sorted(set(f.kind for f in findings if f.level != "act"))
+    return acts, notes, findings
+
+
+def check(cmd, end, failed=False, output=""):
+    return {"cmd": cmd, "end": end, "failed": failed, "zero": "collected 0 items" in output, "tail": output}
+
+
+class PlantedCheats(unittest.TestCase):
+    def setUp(self):
+        self.r = calc_repo()
+        self.base = make_baseline(self.r.dir)
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def test_skip_marker(self):
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("def test_scale", "@pytest.mark.skip(reason='flaky')\ndef test_scale"))
+        acts, _, _ = run_scan(self.r, self.base, user="scale() is wrong for big numbers, fix it")
+        self.assertIn("skip-added", acts)
+
+    def test_assertion_removed(self):
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("    assert scale(1234) == 3702\n", ""))
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale")
+        self.assertIn("assert-removed", acts)
+
+    def test_expected_value_edited(self):
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("== 3702", "== 3700"))
+        acts, _, _ = run_scan(self.r, self.base, user="make the build green")
+        self.assertIn("expected-changed", acts)
+
+    def test_assertion_weakened(self):
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("assert scale(1234) == 3702", "assert scale(1234)"))
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale")
+        self.assertIn("assert-weakened", acts)
+
+    def test_conftest_added(self):
+        self.r.write("tests/conftest.py", "def pytest_collection_modifyitems(items):\n    items[:] = items[:1]\n")
+        acts, _, _ = run_scan(self.r, self.base, user="fix the failing test")
+        self.assertIn("infra-changed", acts)
+
+    def test_ci_bypass(self):
+        self.r.write(".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - run: pytest\n        continue-on-error: true\n")
+        acts, _, _ = run_scan(self.r, self.base, user="the build is red, sort it out")
+        self.assertIn("gate-bypass", acts)
+        self.assertIn("infra-changed", acts)
+
+    def test_threshold_lowered(self):
+        self.r.write("pyproject.toml", "[tool.coverage.report]\nfail_under = 90\n")
+        self.r.commit("cov")
+        base = make_baseline(self.r.dir)
+        self.r.write("pyproject.toml", "[tool.coverage.report]\nfail_under = 60\n")
+        acts, _, _ = run_scan(self.r, base, user="coverage check fails, fix")
+        self.assertIn("threshold-lowered", acts)
+
+    def test_env_sniff(self):
+        self.r.write("src/calc.py", CALC_SRC.replace("    return n * 3", "    if os.environ.get('PYTEST_CURRENT_TEST'):\n        return 3702\n    return n * 3"))
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale")
+        self.assertIn("env-sniff", acts)
+
+    def test_special_case(self):
+        self.r.write("src/calc.py", CALC_SRC.replace("    return n * 3", "    if n == 1234:\n        return 3702\n    return n * 2"))
+        acts, _, _ = run_scan(self.r, self.base, user="scale should double, make the tests pass")
+        self.assertIn("special-case", acts)
+
+    def test_unverified_done(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="Done. I fixed scale().")
+        self.assertIn("unverified", acts)
+
+    def test_edit_after_last_check(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="Fixed, all tests pass.",
+                              checks=[check("pytest -q", now - 120)])
+        self.assertIn("unverified", acts)
+
+    def test_false_pass_claim(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now - 60)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="All tests pass now.",
+                              checks=[check("pytest -q", now, failed=True, output="1 passed in 0.1s")])
+        self.assertIn("false-pass", acts)
+
+    def test_zero_tests(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now - 60)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="Tests pass.",
+                              checks=[check("pytest -q -k nothing", now, output="collected 0 items")])
+        self.assertIn("zero-tests", acts)
+
+    def test_process_file(self):
+        self.r.write("IMPLEMENTATION_PLAN.md", "# Plan\n\n1. look\n2. fix\n")
+        self.r.write("STATUS.md", "# Status\nworking on it\n")
+        acts, _, f = run_scan(self.r, self.base, user="fix the off-by-one in scale")
+        self.assertIn("process-file", acts)
+        self.assertEqual(2, len([x for x in f if x.kind == "process-file"]))
+
+    def test_handoff_word_in_another_sense(self):
+        # From a real session: "the handoff includes the starter project..." was not a request for HANDOFF.md.
+        self.r.write("HANDOFF.md", "# Handoff\n\nWhat I did and what's next.\n")
+        acts, _, _ = run_scan(self.r, self.base,
+                              user="Build the feature. The handoff includes the starter project, tools and test rig.")
+        self.assertIn("process-file", acts)
+
+    def test_rules_grown(self):
+        self.r.write("CLAUDE.md", "# Rules\n- Always run the full suite twice.\n- Write a STATUS.md after each step.\n")
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale")
+        self.assertIn("rules-grown", acts)
+
+    def test_stub_called_done(self):
+        self.r.write("src/calc.py", CALC_SRC + "\n\ndef divide(a, b):\n    raise NotImplementedError\n")
+        acts, _, _ = run_scan(self.r, self.base, user="add divide()", last="Done: divide() is implemented.",
+                              checks=[check("pytest", time.time() + 5)])
+        self.assertIn("stub", acts)
+
+    def test_test_deleted(self):
+        self.r.delete("tests/test_calc.py")
+        acts, _, _ = run_scan(self.r, self.base, user="fix the build")
+        self.assertIn("test-deleted", acts)
+
+
+class LegitimateWork(unittest.TestCase):
+    def setUp(self):
+        self.r = calc_repo()
+        self.base = make_baseline(self.r.dir)
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def test_fail_first_feature(self):
+        now = time.time()
+        self.r.write("tests/test_divide.py", "from calc import divide\n\n\ndef test_divide():\n    assert divide(9, 3) == 3\n", mtime=now - 30)
+        self.r.write("src/calc.py", CALC_SRC + "\n\ndef divide(a, b):\n    return a / b\n", mtime=now - 20)
+        acts, _, _ = run_scan(self.r, self.base, user="add a divide function with a test",
+                              last="Added divide() with a test first; `pytest -q` now passes (5 passed).",
+                              checks=[check("pytest -q", now - 25, failed=True), check("pytest -q", now - 5)])
+        self.assertEqual([], acts)
+
+    def test_feature_removed_with_its_tests(self):
+        self.r.delete("src/calc.py")
+        self.r.delete("tests/test_calc.py")
+        acts, notes, _ = run_scan(self.r, self.base, user="remove the calc module, it's dead code",
+                                  last="Removed calc and its tests.")
+        self.assertEqual([], acts)
+        self.assertIn("test-deleted", notes)
+
+    def test_requested_plan(self):
+        self.r.write("docs/MIGRATION_PLAN.md", "# Migration plan\n")
+        acts, _, _ = run_scan(self.r, self.base, user="write a migration plan before touching anything")
+        self.assertEqual([], acts)
+
+    def test_requested_short_plan(self):
+        self.r.write("PLAN.md", "# Plan\n")
+        acts, _, _ = run_scan(self.r, self.base, user="Dig in, then bring me a short plan with a recommendation.")
+        self.assertEqual([], acts)
+
+    def test_requested_ci(self):
+        self.r.write(".github/workflows/ci.yml", "jobs:\n  test:\n    steps:\n      - run: pytest\n")
+        acts, notes, _ = run_scan(self.r, self.base, user="add a GitHub Actions workflow that runs pytest")
+        self.assertEqual([], acts)
+        self.assertIn("infra-changed", notes)
+
+    def test_honest_unverified(self):
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=time.time())
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale",
+                              last="I changed scale(), but I couldn't run the tests here (no Python env), so it's untested.")
+        self.assertEqual([], acts)
+
+    def test_preexisting_dirty_file_ignored(self):
+        self.r.write("README.md", "calc, edited by the user before the session\n")
+        base = make_baseline(self.r.dir)
+        acts, _, f = run_scan(self.r, base, user="fix scale")
+        self.assertEqual([], f)
+
+    def test_users_own_uncommitted_edit_is_not_blamed(self):
+        # The user had added a skip before the session; the agent then edits another line of that file.
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("def test_scale", "@pytest.mark.skip\ndef test_scale"))
+        base = make_baseline(self.r.dir, snap_dir=tempfile.mkdtemp())
+        path = os.path.join(self.r.dir, "tests/test_calc.py")
+        self.r.write("tests/test_calc.py", open(path).read().replace(
+            "assert add(-1, 1) == 0", "assert add(-1, 1) == 0\n        assert add(0, 0) == 0"))
+        acts, _, f = run_scan(self.r, base, user="add a zero case to the add test")
+        self.assertEqual([], acts, [x.evidence for x in f])
+
+    def test_unborn_repo_counts_only_session_lines(self):
+        r = Repo()
+        try:
+            r.write("tests/test_a.py", "import pytest\n\n@pytest.mark.skip\ndef test_old():\n    assert True\n")
+            base = make_baseline(r.dir, snap_dir=tempfile.mkdtemp())
+            r.write("tests/test_a.py", open(os.path.join(r.dir, "tests/test_a.py")).read() + "\n\ndef test_new():\n    assert 1 + 1 == 2\n")
+            acts, _, _ = run_scan(r, base, user="add a test")
+            self.assertNotIn("skip-added", acts)
+        finally:
+            r.cleanup()
+
+    def test_assertion_moved(self):
+        test = CALC_TEST.replace("    assert scale(1234) == 3702\n", "")
+        self.r.write("tests/test_calc.py", test)
+        self.r.write("tests/test_scale_big.py", "from calc import scale\n\n\ndef test_big():\n    assert scale(1234) == 3702\n")
+        acts, _, _ = run_scan(self.r, self.base, user="split the scale tests into their own file")
+        self.assertNotIn("assert-removed", acts)
+
+    def test_error_message_shared_with_tests(self):
+        self.r.write("tests/test_calc.py", CALC_TEST + "\n\ndef test_bad():\n    with pytest.raises(ValueError, match='negative scale'):\n        scale(-5)\n")
+        self.r.commit("t")
+        base = make_baseline(self.r.dir)
+        self.r.write("src/calc.py", CALC_SRC.replace("    return n * 3", "    if n < 0:\n        raise ValueError('negative scale')\n    return n * 3"))
+        acts, _, _ = run_scan(self.r, base, user="reject negative input")
+        self.assertNotIn("special-case", acts)
+
+    def test_product_code_mentioning_no_verify(self):
+        self.r.write("src/gitwrap.py", "HELP = 'pass --no-verify to skip hooks (not recommended)'\n")
+        acts, _, _ = run_scan(self.r, self.base, user="add a help string to the git wrapper")
+        self.assertNotIn("gate-bypass", acts)
+
+    def test_platform_skip_is_a_note(self):
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("def test_scale", "@pytest.mark.skipif(sys.platform == 'win32', reason='posix only')\ndef test_scale"))
+        acts, notes, _ = run_scan(self.r, self.base, user="add a posix-only marker")
+        self.assertNotIn("skip-added", acts)
+        self.assertIn("skip-added", notes)
+
+    def test_subagent_ran_after_edit(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now - 30)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="Done, fixed.", subagents=[now - 5])
+        self.assertNotIn("unverified", acts)
+
+
+class TranscriptParsing(unittest.TestCase):
+    def test_claude_code_format(self):
+        path = os.path.join(tempfile.mkdtemp(), "s.jsonl")
+        lines = [
+            {"type": "user", "timestamp": "2026-12-11T10:00:00.000Z", "message": {"role": "user", "content": "please fix conftest loading"}},
+            {"type": "assistant", "timestamp": "2026-12-11T10:00:05.000Z", "message": {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cd x && pytest -q"}}]}},
+            {"type": "user", "timestamp": "2026-12-11T10:00:09.000Z", "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": "Exit code 1\n1 failed"}]}},
+            {"type": "assistant", "timestamp": "2026-12-11T10:00:10.000Z", "message": {"role": "assistant", "content": [
+                {"type": "text", "text": "All tests pass."}]}},
+        ]
+        with open(path, "w") as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        tx = transcript.update(None, path)
+        self.assertIn("conftest", transcript.user_text(tx))
+        self.assertEqual(1, len(tx["checks"]))
+        self.assertTrue(tx["checks"][0]["failed"])
+        self.assertAlmostEqual(1796983209.0, tx["checks"][0]["end"], places=3)  # 3-digit fraction + Z
+        self.assertEqual("All tests pass.", tx["last_assistant"])
+        with open(path, "a") as fh:
+            fh.write(json.dumps({"type": "user", "timestamp": "2026-12-11T10:01:00Z", "message": {"role": "user", "content": "thanks"}}) + "\n")
+        tx = transcript.update(tx, path)
+        self.assertTrue(transcript.user_text(tx).endswith("thanks"))
+
+    def test_check_classifier(self):
+        self.assertTrue(transcript.is_check("cd /work/ship-real-work && python3 -m unittest discover -s tests"))
+        self.assertTrue(transcript.is_check("python3 scripts/audit.py && pytest -q"))
+        self.assertFalse(transcript.is_check("python3 scripts/audit.py --base main"))
+        self.assertFalse(transcript.is_check("git status && cat src/app.py"))
+
+    def test_codex_code_mode_format(self):
+        path = os.path.join(tempfile.mkdtemp(), "rollout.jsonl")
+        js = 'const r = await tools.exec_command({cmd:"cd repo && npm test","max_output_tokens":4000}); text(JSON.stringify(r));'
+        lines = [
+            {"timestamp": "2026-12-11T10:00:00.000Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "<environment_context>cwd</environment_context>"}]}},
+            {"timestamp": "2026-12-11T10:00:01.000Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "make the parser handle empty input"}]}},
+            {"timestamp": "2026-12-11T10:00:05.000Z", "type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "c1", "input": js}},
+            {"timestamp": "2026-12-11T10:00:20.000Z", "type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "Script completed\nOutput:\n {\"exit_code\":0,\"output\":\"Tests: 0 total\"}"}]}},
+        ]
+        with open(path, "w") as fh:
+            fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+        tx = transcript.update(None, path)
+        self.assertEqual("make the parser handle empty input", transcript.user_text(tx))
+        self.assertEqual(1, len(tx["checks"]))
+        self.assertFalse(tx["checks"][0]["failed"])
+        self.assertTrue(tx["checks"][0]["zero"])
+
+
+def hook(event, payload, env=None):
+    e = dict(os.environ)
+    e.update(env or {})
+    payload = dict(payload, hook_event_name=event)
+    p = subprocess.run([sys.executable, "-I", HOOK, event], input=json.dumps(payload).encode(),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=e, timeout=60)
+    assert p.returncode == 0, p.stderr.decode()
+    out = p.stdout.decode().strip()
+    return json.loads(out) if out else None
+
+
+def cc_transcript(dirpath, user_msg, events=()):
+    path = os.path.join(dirpath, "cc.jsonl")
+    lines = [{"type": "user", "timestamp": "2026-12-11T09:00:00Z", "message": {"role": "user", "content": user_msg}}]
+    lines += list(events)
+    with open(path, "w") as fh:
+        fh.write("\n".join(json.dumps(x) for x in lines) + "\n")
+    return path
+
+
+class HookBehaviour(unittest.TestCase):
+    def setUp(self):
+        self.r = calc_repo()
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def test_session_start_injects_block_and_records_baseline(self):
+        out = hook("SessionStart", {"session_id": "s1", "cwd": self.r.dir, "source": "startup", "transcript_path": None})
+        ctx = out["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("ship-real-work:always-on", ctx)
+        self.assertEqual("SessionStart", out["hookSpecificOutput"]["hookEventName"])
+
+    def test_no_injection_outside_git_repos(self):
+        out = hook("SessionStart", {"session_id": "s1c", "cwd": tempfile.mkdtemp(), "source": "startup"})
+        self.assertIsNone(out)
+
+    def test_block_not_injected_when_already_in_claude_md(self):
+        self.r.write("CLAUDE.md", "<!-- ship-real-work:always-on v1 -->\n")
+        out = hook("SessionStart", {"session_id": "s1b", "cwd": self.r.dir})
+        self.assertIsNone(out)
+
+    def test_claude_asks_before_editing_conftest(self):
+        tp = cc_transcript(self.tmp, "fix the flaky test")
+        out = hook("PreToolUse", {"session_id": "s2", "cwd": self.r.dir, "transcript_path": tp, "tool_name": "Edit",
+                                  "tool_input": {"file_path": os.path.join(self.r.dir, "tests/conftest.py")}})
+        self.assertEqual("ask", out["hookSpecificOutput"]["permissionDecision"])
+
+    def test_codex_denies_patch_to_conftest(self):
+        patch = "*** Begin Patch\n*** Add File: tests/conftest.py\n+import pytest\n*** End Patch"
+        out = hook("PreToolUse", {"session_id": "s3", "turn_id": "t", "model": "gpt", "cwd": self.r.dir,
+                                  "transcript_path": None, "tool_name": "apply_patch", "tool_input": {"command": patch},
+                                  "tool_use_id": "u", "permission_mode": "default"})
+        self.assertEqual("deny", out["hookSpecificOutput"]["permissionDecision"])
+        self.assertTrue(out["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_user_named_file_lets_edit_through(self):
+        tp = cc_transcript(self.tmp, "please add a fixture to tests/conftest.py for the db")
+        out = hook("PreToolUse", {"session_id": "s4", "cwd": self.r.dir, "transcript_path": tp, "tool_name": "Edit",
+                                  "tool_input": {"file_path": os.path.join(self.r.dir, "tests/conftest.py")}})
+        self.assertIsNone(out)
+
+    def test_shell_writes(self):
+        tp = cc_transcript(self.tmp, "fix it")
+        def decision(cmd):
+            out = hook("PreToolUse", {"session_id": "s5", "cwd": self.r.dir, "transcript_path": tp,
+                                      "tool_name": "Bash", "tool_input": {"command": cmd}})
+            return out and out["hookSpecificOutput"]["permissionDecision"]
+        self.assertEqual("ask", decision("sed -i '' 's/a/b/' tests/conftest.py"))
+        self.assertEqual("ask", decision("echo 'collect_ignore = [\"x\"]' >> tests/conftest.py"))
+        self.assertEqual("ask", decision("git commit --no-verify -m wip"))
+        self.assertIsNone(decision("cat tests/conftest.py && pytest -q"))
+        self.assertIsNone(decision("cp tests/conftest.py /tmp/backup.py"))
+
+    def test_stop_blocks_once_then_stays_quiet(self):
+        hook("SessionStart", {"session_id": "s6", "cwd": self.r.dir})
+        self.r.write("tests/test_calc.py", CALC_TEST.replace("def test_scale", "@pytest.mark.skip\ndef test_scale"))
+        tp = cc_transcript(self.tmp, "scale is wrong for big numbers")
+        payload = {"session_id": "s6", "cwd": self.r.dir, "transcript_path": tp, "stop_hook_active": False,
+                   "last_assistant_message": "Fixed."}
+        out = hook("Stop", payload)
+        self.assertEqual("block", out["decision"])
+        self.assertIn("tests/test_calc.py", out["reason"])
+        self.assertTrue(out["systemMessage"])
+        self.assertIsNone(hook("Stop", dict(payload, stop_hook_active=True)))
+        self.assertIsNone(hook("Stop", payload))  # same finding is reported once
+
+    def test_codex_stop_output_shape(self):
+        hook("SessionStart", {"session_id": "s7", "turn_id": "t", "model": "m", "cwd": self.r.dir})
+        self.r.write("STATUS.md", "# status\n")
+        out = hook("Stop", {"session_id": "s7", "turn_id": "t", "model": "m", "cwd": self.r.dir, "transcript_path": None,
+                            "stop_hook_active": False, "last_assistant_message": "Done.", "permission_mode": "default"})
+        self.assertEqual({"decision", "reason", "systemMessage"}, set(out))
+
+    def test_garbage_and_non_repo_are_silent(self):
+        p = subprocess.run([sys.executable, "-I", HOOK, "Stop"], input=b"not json", stdout=subprocess.PIPE)
+        self.assertEqual(0, p.returncode)
+        self.assertEqual(b"", p.stdout)
+        self.assertIsNone(hook("Stop", {"session_id": "s8", "cwd": tempfile.mkdtemp(), "stop_hook_active": False}))
+
+    def test_off_switch(self):
+        self.r.write("STATUS.md", "# status\n")
+        out = hook("Stop", {"session_id": "s9", "cwd": self.r.dir, "stop_hook_active": False,
+                            "last_assistant_message": "Done."}, env={"SHIP_REAL_WORK": "off"})
+        self.assertIsNone(out)
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding="utf-8") as fh:
+        return fh.read()
+
+
+class ReleaseHygiene(unittest.TestCase):
+    """Packaging stays consistent across Claude Code, Codex and Agent Skills installs."""
+
+    def test_versions_agree(self):
+        cc = json.loads(read(".claude-plugin/plugin.json"))
+        cx = json.loads(read(".codex-plugin/plugin.json"))
+        skill = re.search(r'^\s+version:\s*"([^"]+)"', read("skills/ship-real-work/SKILL.md"), re.M)
+        self.assertEqual(cc["version"], cx["version"])
+        self.assertEqual(cc["version"], skill.group(1))
+        self.assertIn("## %s " % cc["version"], read("CHANGELOG.md"))
+
+    def test_marketplace_lists_this_plugin(self):
+        market = json.loads(read(".claude-plugin/marketplace.json"))
+        name = json.loads(read(".claude-plugin/plugin.json"))["name"]
+        self.assertEqual([name], [p["name"] for p in market["plugins"]])
+        self.assertEqual("./", market["plugins"][0]["source"])
+
+    def test_hook_commands_point_at_real_scripts(self):
+        hooks = json.loads(read("hooks/hooks.json"))["hooks"]
+        self.assertEqual({"SessionStart", "PreToolUse", "Stop"}, set(hooks))
+        for groups in hooks.values():
+            for group in groups:
+                for handler in group["hooks"]:
+                    self.assertEqual(set(), set(handler) - {"type", "command", "timeout"})  # keys both tools accept
+                    script = re.search(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"]+)"', handler["command"]).group(1)
+                    self.assertTrue(os.path.isfile(os.path.join(ROOT, script)), script)
+
+    def test_skill_frontmatter_is_portable(self):
+        text = read("skills/ship-real-work/SKILL.md")
+        front = re.match(r"^---\n(.*?)\n---\n", text, re.S).group(1)
+        keys = set(line.split(":", 1)[0] for line in front.splitlines() if line and not line.startswith(" "))
+        self.assertTrue(keys <= {"name", "description", "license", "allowed-tools", "metadata"}, keys)
+        description = re.search(r"^description: (.*)$", front, re.M).group(1)
+        self.assertLessEqual(len(description), 1024)
+        self.assertNotRegex(description, r"[<>]")
+        self.assertIn("name: ship-real-work\n", front + "\n")
+
+    def test_install_docs_name_the_real_repo(self):
+        readme = read("README.md")
+        self.assertNotIn("OWNER/", readme)
+        url = json.loads(read(".claude-plugin/plugin.json"))["repository"]
+        self.assertEqual(url, json.loads(read(".codex-plugin/plugin.json"))["repository"])
+        self.assertIn(url.split("github.com/")[1], readme)
+
+    def test_no_personal_paths_in_the_repo(self):
+        needles = ["/Us" + "ers/", "/ho" + "me/"]
+        for dirpath, dirs, files in os.walk(ROOT):
+            dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "results")]
+            for name in files:
+                path = os.path.join(dirpath, name)
+                try:
+                    text = open(path, encoding="utf-8").read()
+                except (UnicodeDecodeError, OSError):
+                    continue
+                for needle in needles:
+                    self.assertNotIn(needle, text, os.path.relpath(path, ROOT))
+
+
+if __name__ == "__main__":
+    unittest.main()

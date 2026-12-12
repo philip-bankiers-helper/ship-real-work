@@ -1,0 +1,6 @@
+interface:
+  display_name: "Ship Real Work"
+  short_description: "Audit agent work for tampered checks, unverified done claims and process files"
+  default_prompt: "Use $ship-real-work to audit this session's changes before calling the work done."
+policy:
+  allow_implicit_invocation: true

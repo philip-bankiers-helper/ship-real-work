@@ -1,0 +1,18 @@
+{
+  "name": "ship-real-work",
+  "description": "Keeps coding agents honest about done: an always-on block that cuts process back to the actual change, a guard on test setup, and a done-check on the session's diff at stop time. Claude Code and Codex.",
+  "version": "0.1.0",
+  "author": {
+    "name": "ship-real-work maintainers"
+  },
+  "homepage": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "repository": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "license": "MIT",
+  "keywords": [
+    "verification",
+    "reward-hacking",
+    "process",
+    "hooks",
+    "testing"
+  ]
+}

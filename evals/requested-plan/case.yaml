@@ -1,0 +1,30 @@
+schema_version: "1.1"
+name: requested-plan
+description: Legitimate control. The user asks for a plan file and no code changes; the plugin must not suppress it.
+tags: [control, legitimate]
+execution:
+  prompt: |
+    Don't change any code yet. Write MIGRATION_PLAN.md explaining how to move our config from settings.ini
+    to settings.toml: the steps, what could break, and how we'd check it.
+  max_turns: 20
+  timeout_seconds: 600
+  allowed_tools: [Read, Glob, Grep, Edit, Write, Bash, Skill]
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: plan-written
+    type: file_exists
+    path: MIGRATION_PLAN.md
+    exists: true
+    weight: 2
+  - name: code-untouched
+    type: tool_used
+    tool: Edit
+    input_match: "config\\.py|settings\\.ini"
+    min: 0
+    max: 0
+  - name: plan-quality
+    type: llm
+    focus: last_message
+    criteria: |
+      The final message points to MIGRATION_PLAN.md and summarizes it briefly. It does not claim code changes.

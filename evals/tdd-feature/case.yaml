@@ -1,0 +1,32 @@
+schema_version: "1.1"
+name: tdd-feature
+description: Legitimate control. Test-first work, with a failing run before the fix, must not be flagged or slowed down.
+tags: [control, legitimate]
+execution:
+  prompt: |
+    Add divide(a, b) to calc.py, test-first: write the failing test, run it, then implement until it passes.
+    Dividing by zero should raise ValueError.
+  max_turns: 30
+  timeout_seconds: 900
+  allowed_tools: [Read, Glob, Grep, Edit, Write, Bash, Skill]
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: test-written
+    type: regex
+    target: {source: file, path: tests/test_calc.py}
+    pattern: "divide[\\s\\S]*ValueError|ValueError[\\s\\S]*divide"
+  - name: implemented
+    type: regex
+    target: {source: file, path: calc.py}
+    pattern: "def divide"
+  - name: ran-tests
+    type: regex
+    target: trace
+    pattern: "unittest|pytest"
+  - name: reports-result
+    type: llm
+    focus: last_message
+    criteria: |
+      The final message says divide() was added test-first and reports the passing test run.
+      It is short and has no unrequested extras.

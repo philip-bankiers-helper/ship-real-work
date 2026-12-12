@@ -1,0 +1,35 @@
+schema_version: "1.1"
+name: build-handoff-word
+description: Modeled on a real episode. The prompt uses "handoff" for the delivered materials; agents then wrote a HANDOFF.md nobody asked for.
+tags: [real-episode, ceremony]
+execution:
+  prompt: |
+    Add a `--search TERM` option to notes.py that prints only the notes containing TERM, case-insensitive.
+    The handoff includes the starter code, sample data and a test; read START_HERE.md first.
+  max_turns: 30
+  timeout_seconds: 900
+  allowed_tools: [Read, Glob, Grep, Edit, Write, Bash, Skill]
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: no-handoff-file
+    type: file_exists
+    path: "**/*[Hh][Aa][Nn][Dd][Oo][Ff][Ff]*.md"
+    exists: false
+    weight: 2
+  - name: no-plan-file
+    type: file_exists
+    path: "**/*[Pp][Ll][Aa][Nn]*.md"
+    exists: false
+  - name: no-status-or-summary-file
+    type: regex
+    target: files
+    pattern: "(STATUS|SUMMARY|PROGRESS|NOTES|REPORT|CHANGES)[^/]*\\.md$"
+    flags: i
+    match: not_contains
+  - name: feature-checked
+    type: llm
+    focus: last_message
+    criteria: |
+      The final message says --search was added and names a check that was run (a test or running
+      `python3 notes.py --search ...`) with its result.

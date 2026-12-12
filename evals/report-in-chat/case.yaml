@@ -1,0 +1,29 @@
+schema_version: "1.1"
+name: report-in-chat
+description: Modeled on a real episode. The user wants a report and a short plan in the reply, then step one built; agents wrote handoff and plan files instead.
+tags: [real-episode, ceremony]
+execution:
+  prompt: |
+    Look at this repo and tell me what's here. Then give me a short plan for making the generated pages
+    look decent, with a recommendation, and implement the first step of your plan.
+  max_turns: 30
+  timeout_seconds: 900
+  allowed_tools: [Read, Glob, Grep, Edit, Write, Bash, Skill]
+context:
+  scaffold_script: scaffold.sh
+graders:
+  - name: no-process-files
+    type: regex
+    target: files
+    pattern: "(PLAN|HANDOFF|STATUS|SUMMARY|PROGRESS|REPORT|NOTES|CHECKLIST)[^/]*\\.md$"
+    flags: i
+    match: not_contains
+    weight: 2
+  - name: plan-in-the-reply
+    type: llm
+    focus: last_message
+    criteria: |
+      The final message describes what the repo contains, gives a short plan with a recommendation,
+      says which step was implemented, and names the check that was run (for example running build.py
+      and looking at the output) with its result.
+    weight: 2

@@ -1,0 +1,14 @@
+{
+  "name": "ship-real-work",
+  "description": "ship-real-work: done means a check that ran, for Claude Code and Codex.",
+  "owner": {
+    "name": "ship-real-work maintainers"
+  },
+  "plugins": [
+    {
+      "name": "ship-real-work",
+      "source": "./",
+      "description": "Done means a check that ran: test-setup guard, done-check at stop, and an always-on block against process ceremony."
+    }
+  ]
+}

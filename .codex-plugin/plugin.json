@@ -1,0 +1,26 @@
+{
+  "name": "ship-real-work",
+  "version": "0.1.0",
+  "description": "Keeps coding agents honest about done: an always-on block that cuts process back to the actual change, a guard on test setup, and a done-check on the session's diff at stop time.",
+  "license": "MIT",
+  "homepage": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "repository": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "keywords": [
+    "verification",
+    "reward-hacking",
+    "process",
+    "hooks",
+    "testing"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Ship Real Work",
+    "shortDescription": "Done means a check that ran; tests stay honest",
+    "longDescription": "Injects a short always-on block, guards test setup and CI config against unrequested edits, and checks the session's diff and transcript when the agent stops: skipped or weakened tests, special-cased outputs, done claims with no check that ran, and leftover process files.",
+    "category": "Coding",
+    "capabilities": [
+      "Read"
+    ],
+    "websiteURL": "https://github.com/philip-bankiers-helper/ship-real-work"
+  }
+}
