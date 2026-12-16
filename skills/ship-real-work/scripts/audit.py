@@ -17,10 +17,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from srw import transcript  # noqa: E402
-from srw.common import git, latest_state_for_repo, load_state  # noqa: E402
+from srw.common import find_state, git  # noqa: E402
 from srw.gitstate import collect_changes, head_sha, instruction_text, repo_root  # noqa: E402
 from srw.report import audit_text  # noqa: E402
 from srw.scan import Context, scan  # noqa: E402
+from srw.session import session_log  # noqa: E402
 
 
 def main():
@@ -38,7 +39,7 @@ def main():
     if not root:
         print("ship-real-work audit: not inside a git repository, nothing to compare.")
         return 0
-    state = load_state(args.session) if args.session else (latest_state_for_repo(root) or {})
+    state = find_state(root, args.session) or {}
     if args.base:
         rc, out = git(["rev-parse", "--verify", "-q", args.base], root)
         if rc != 0:
@@ -49,10 +50,14 @@ def main():
         base = (state.get("baselines") or {}).get(root) or {"head": head_sha(root), "dirty": {}}
 
     tx = state.get("tx")
-    path = args.transcript or (tx or {}).get("path")
+    path = args.transcript or state.get("transcript") or (tx or {}).get("path")
     tx = transcript.update(tx if (tx and tx.get("path") == path) else None, path) if path else None
+    tx = tx if transcript.readable(tx) else None
 
     changes = collect_changes(root, base)
+    own, started = session_log(state, root, tx or {}, base) if state else (None, [])
+    own = None if args.base else own
+    others = [c.path for c in changes if own and not own(c)]
     ctx = Context(
         root,
         base_head=base.get("head"),
@@ -61,19 +66,21 @@ def main():
         last_message=args.message or "",
         checks=(tx or {}).get("checks"),
         subagents=(tx or {}).get("subagents"),
+        started=started,
         asked=state.get("asked"),
         edited_ok=(tx or {}).get("edited_ok"),
     )
-    findings = scan(changes, ctx) if changes else []
+    findings = scan(changes, ctx, own) if changes else []
+    changes = [c for c in changes if c.path not in others]
     checks = (tx or {}).get("checks") or []
     if args.json:
         print(json.dumps({
-            "repo": root, "base": base.get("head"), "changed": [c.path for c in changes],
+            "repo": root, "base": base.get("head"), "changed": [c.path for c in changes], "left_out": others,
             "last_check": checks[-1] if checks else None,
             "findings": [f.as_dict() for f in findings],
         }, indent=2))
     else:
-        print(audit_text(changes, findings, checks, transcript_known=bool(tx)))
+        print(audit_text(changes, findings, checks, transcript_known=bool(tx), others=others))
         code = [c for c in changes if c.is_code and c.status != "D" and c.mtime]
         if tx and code and checks and checks[-1].get("end"):
             later = sorted(c.path for c in code if c.mtime > checks[-1]["end"] + 1)

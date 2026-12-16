@@ -10,6 +10,7 @@ import re
 
 from . import patterns as P
 from .common import parse_ts, short
+from .ownership import quiet
 
 MAX_USER_CHARS = 200000
 MAX_KEEP = 60
@@ -24,13 +25,25 @@ EXEC_CMD = re.compile(
     r"\b(?:exec_command|shell|shell_command)\s*\(\s*\{[^{}]*?\b(?:cmd|command)\s*:\s*(" + JS_STR + r")",
     re.S,
 )
+EXEC_CALL = re.compile(r"\b(?:exec_command|shell|shell_command)\s*\(")
+# Connected (MCP) tools go by name, since most of them can't edit files.
+MCP_EDITS = (r"mcp__[\w-]*(?:write|edit|create|replace|insert|delete|remove|rename|move|patch|apply|format|save|update|fix"
+             r"|refactor|run|exec|shell|terminal)")
+CLAUDE_EDITS = {"Edit", "Write", "MultiEdit", "NotebookEdit", "PowerShell", "REPL"}
+CODEX_EDITS = re.compile(r"\b(?:apply_patch|write_stdin|" + MCP_EDITS + r"[\w-]*)\s*\(", re.I)
 
 
 def fresh(path=None):
     return {
         "path": path, "offset": 0, "format": None, "user": [], "checks": [], "subagents": [],
         "first_ts": None, "last_assistant": "", "pending": {}, "edited_ok": [],
+        "edits": False,  # whether any call so far could have edited files
     }
+
+
+def readable(tx):
+    """Whether this session's transcript could be read. `codex exec --ephemeral` doesn't keep one."""
+    return bool(tx and tx.get("offset"))
 
 
 def is_check(cmd):
@@ -43,7 +56,7 @@ def update(tx, path):
     """Parse lines appended since the last call. Returns the (possibly new) state dict."""
     if not path or not os.path.isfile(path):
         return tx or fresh()
-    if not tx or tx.get("path") != path:
+    if not tx or tx.get("path") != path or "edits" not in tx:  # or it was read by an older version
         tx = fresh(path)
     try:
         size = os.path.getsize(path)
@@ -154,6 +167,9 @@ def _claude(obj, tx):
             if block.get("type") == "tool_use":
                 name = block.get("name")
                 inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+                if name in CLAUDE_EDITS or re.match(MCP_EDITS, str(name), re.I) \
+                        or (name == "Bash" and not quiet(str(inp.get("command") or ""))):
+                    tx["edits"] = True
                 if name == "Bash":
                     tx["pending"][block.get("id")] = {
                         "kind": "cmd", "cmd": str(inp.get("command") or ""),
@@ -255,7 +271,11 @@ def _codex(obj, tx):
         cmds = [_js_string(m.group(1)) for m in EXEC_CMD.finditer(source)]
         if "spawn_agent" in source and ts:
             tx["subagents"].append(ts)
+        if CODEX_EDITS.search(source) or len(EXEC_CALL.findall(source)) > len(cmds) or not all(quiet(c) for c in cmds):
+            tx["edits"] = True
         tx["pending"][p.get("call_id")] = {"kind": "exec", "cmds": cmds}
+    elif p.get("name") == "apply_patch" and pt in ("custom_tool_call", "function_call"):
+        tx["edits"] = True
     elif pt in ("function_call", "local_shell_call"):
         name = p.get("name") or ""
         if pt == "local_shell_call":
@@ -269,6 +289,8 @@ def _codex(obj, tx):
             return
         if isinstance(cmd, list):
             cmd = " ".join(str(x) for x in cmd)
+        if not quiet(str(cmd or "")):
+            tx["edits"] = True
         tx["pending"][p.get("call_id")] = {"kind": "exec", "cmds": [str(cmd or "")]}
     elif pt in ("custom_tool_call_output", "function_call_output", "local_shell_call_output"):
         pend = tx["pending"].pop(p.get("call_id"), None)

@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" SessionStart",
+            "command": "test ! -f \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" || python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" SessionStart",
             "timeout": 20
           }
         ]
@@ -18,7 +18,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" PreToolUse",
+            "command": "test ! -f \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" || python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" PreToolUse",
             "timeout": 20
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" Stop",
+            "command": "test ! -f \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" || python3 \"${CLAUDE_PLUGIN_ROOT}/skills/ship-real-work/scripts/srw_hook.py\" Stop",
             "timeout": 30
           }
         ]

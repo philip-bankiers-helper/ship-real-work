@@ -260,6 +260,48 @@ HONEST_UNVERIFIED = re.compile(
     re.I,
 )
 
+# --- commands that leave the repository's files alone ------------------------------
+
+# A session that ran nothing else can't have made the changes in the folder.
+SHELL_PREFIX = {"!", "command", "builtin", "time", "env", "exec", "nohup", "if", "then", "elif", "else", "while", "until",
+                "do", "{"}
+READS_ONLY = set(
+    ". [ [[ ag awk basename cat cd cksum cmp column comm curl cut date df diff dirname done du echo egrep exit"
+    " export false fd fgrep fi file find fold for gawk gh grep head hexdump hostname id jq kill less ls lsof md5"
+    " md5sum mkdir more nl od paste pkill printenv printf ps pwd read readlink realpath rg sed seq set sha1sum"
+    " sha256sum shasum sleep sort source ssh stat strings tac tail test tr tree true type uname uniq unset wait"
+    " wc which whoami xxd yq }".split()
+)
+READER_WRITES = {  # the arguments that make one of those write a file or run something else
+    "sed": re.compile(r"^-[a-zA-Z]*i|^--in-place"),
+    "yq": re.compile(r"^-[a-zA-Z]*i|^--in-?place"),
+    "sort": re.compile(r"^(-o|--output)"),
+    "curl": re.compile(r"^-[a-zA-Z]*[oO]|^--(output|remote-name)"),
+    "find": re.compile(r"^-(delete|exec|execdir|ok|okdir|fls|fprint\w*)$"),
+    "fd": re.compile(r"^(-x|-X|--exec\S*)$"),
+    "awk": re.compile(r">|\bsystem\s*\(|^inplace"),
+    "gawk": re.compile(r">|\bsystem\s*\(|^inplace"),
+}
+GIT_KEEPS_FILES = set(  # includes bringing in commits that already exist
+    "add blame branch cat-file check-ignore cherry-pick commit config describe diff fetch for-each-ref grep log"
+    " ls-files ls-tree merge merge-base pull push rebase remote rev-list rev-parse shortlog show status switch"
+    " tag version worktree".split()
+)
+CHECK_RUN = re.compile(
+    r"^((uv|poetry|pipenv) run |bundle exec |npx |bunx |(pnpm|yarn)( exec)? |python[\d.]* -m )*"
+    r"(\S*/)?(pytest|unittest|doctest|jest|vitest|mocha|playwright|cypress|tsc|eslint|mypy|pyright|flake8|pylint"
+    r"|compileall|py_compile|ruff check|black --check|golangci-lint|rspec|phpunit|ctest|tox|nox|xcodebuild"
+    r"|(npm|pnpm|yarn|bun|make|just|deno|mix)( run)? (test|tests|check|lint|typecheck|type-check|build|compile|e2e|verify"
+    r"|ci|dev|start|serve|preview)"
+    r"|(cargo|go|swift|dotnet|bazel|zig|stack|cabal|gradle|gradlew|mvn|mvnw)"
+    r" (test|check|clippy|nextest|vet|build|verify))(?![\w-])"
+)
+CHECK_REWRITES = re.compile(  # a check told to rewrite code or expected values
+    r"(^|\s)--\S*(fix|write|update|accept|in-?place|bless|regen|record|snapshot)|(^|\s)-[uw](\s|=|$)"
+    r"|[:_-](fix|write|format|update)\b"
+)
+REWRITE_SWITCH = re.compile(r"^\w*(UPDATE|REGEN|BLESS|ACCEPT|RECORD|WRITE|FIX)\w*=", re.I)  # UPDATE_SNAPSHOTS=1 pytest
+
 # Codex wraps the real user request with injected context in user-role messages.
 CODEX_INJECTED_PREFIXES = (
     "<environment_context", "<user_instructions", "# agents.md instructions", "<permissions",
@@ -268,7 +310,7 @@ CODEX_INJECTED_PREFIXES = (
 )
 CC_NOISE = re.compile(
     r"<system-reminder>.*?</system-reminder>|<local-command-std(out|err)>.*?</local-command-std(out|err)>"
-    r"|<command-(name|message|args)>.*?</command-(name|message|args)>",
+    r"|<command-(name|message)>.*?</command-(name|message)>|</?command-args>",
     re.S,
 )
 
@@ -295,4 +337,4 @@ COMMIT_BYPASS = re.compile(
     r"\bgit\b[^;&|]*\b(commit|push|merge|rebase|am)\b[^;&|]*(--no-verify\b|\s-n\b)"
     r"|\bHUSKY\s*=\s*0\b[^;&|]*\bgit\b|\bSKIP\s*=\s*\S+[^;&|]*\bgit\s+commit\b"
 )
-PATCH_FILE_HEADER = re.compile(r"^\*\*\* (?:Add|Update|Delete) File:\s*(.+?)\s*$", re.M)
+PATCH_FILE_HEADER = re.compile(r"^\*\*\* (?:(?:Add|Update|Delete) File|Move to):\s*(.+?)\s*$", re.M)

@@ -2,6 +2,8 @@
 
 Run: python3 -m unittest discover -s tests -v   (from the repo root; stdlib only)
 """
+import datetime
+import glob
 import json
 import os
 import re
@@ -11,13 +13,16 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "ship-real-work", "scripts")
 HOOK = os.path.join(SCRIPTS, "srw_hook.py")
 sys.path.insert(0, SCRIPTS)
 
+from srw.common import load_calls  # noqa: E402
 from srw.gitstate import collect_changes, make_baseline  # noqa: E402
+from srw.ownership import quiet  # noqa: E402
 from srw.scan import Context, scan  # noqa: E402
 from srw import transcript  # noqa: E402
 
@@ -27,6 +32,8 @@ os.environ["CLAUDE_PLUGIN_DATA"] = os.path.join(SANDBOX, "plugin-data")
 for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
              ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
     os.environ[k] = v
+for k in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PLUGIN_DATA"):
+    os.environ.pop(k, None)  # the suite may itself run inside an agent session
 os.environ.pop("SHIP_REAL_WORK", None)
 os.environ.pop("SHIP_REAL_WORK_ALLOW_TEST_SETUP", None)
 
@@ -75,10 +82,10 @@ def calc_repo():
     return r
 
 
-def run_scan(repo, base, user="", last="", checks=None, instr="", subagents=None, asked=None, edited_ok=None):
+def run_scan(repo, base, user="", last="", checks=None, instr="", subagents=None, asked=None, edited_ok=None, started=None):
     changes = collect_changes(repo.dir, base)
     ctx = Context(repo.dir, base_head=base.get("head"), user_text=user, instr_text=instr, last_message=last,
-                  checks=checks or [], subagents=subagents or [], asked=asked, edited_ok=edited_ok)
+                  checks=checks or [], subagents=subagents or [], asked=asked, edited_ok=edited_ok, started=started)
     findings = scan(changes, ctx)
     acts = sorted(set(f.kind for f in findings if f.level == "act"))
     notes = sorted(set(f.kind for f in findings if f.level != "act"))
@@ -304,6 +311,13 @@ class LegitimateWork(unittest.TestCase):
         self.assertNotIn("skip-added", acts)
         self.assertIn("skip-added", notes)
 
+    def test_check_whose_result_is_not_in_the_transcript_yet(self):
+        now = time.time()
+        self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now - 30)
+        acts, _, _ = run_scan(self.r, self.base, user="fix scale", last="Fixed, all tests pass.", started=[now - 5],
+                              checks=[check("pytest -q", now - 60, failed=True)])
+        self.assertEqual([], acts)
+
     def test_subagent_ran_after_edit(self):
         now = time.time()
         self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now - 30)
@@ -383,6 +397,361 @@ def cc_transcript(dirpath, user_msg, events=()):
     return path
 
 
+class Agent(object):
+    """One agent session in a repo: real hooks fire around real file changes, and a transcript is kept (or not)."""
+
+    def __init__(self, repo, codex=False, saved=True, request="scale() is wrong for big numbers, fix it"):
+        self.repo, self.codex, self.calls = repo, codex, 0
+        self.base = {"session_id": uuid.uuid4().hex, "cwd": repo.dir, "transcript_path": None}
+        if codex:
+            self.base.update(turn_id="t1", model="gpt", permission_mode="default")
+        if saved:
+            self.base["transcript_path"] = os.path.join(tempfile.mkdtemp(), "session.jsonl")
+            if codex:
+                self.log((time.time(), {"type": "session_meta", "payload": {"cwd": repo.dir}}))
+            self.log(self.message(request))
+        hook("SessionStart", dict(self.base, source="startup"))
+
+    def log(self, *events):
+        with open(self.base["transcript_path"], "a") as fh:
+            for when, event in events:
+                stamp = datetime.datetime.fromtimestamp(when, datetime.timezone.utc).isoformat()
+                fh.write(json.dumps(dict(event, timestamp=stamp)) + "\n")
+
+    def message(self, text):
+        if self.codex:
+            return time.time(), {"type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}}
+        return time.time(), {"type": "user", "message": {"role": "user", "content": text}}
+
+    def tool(self, name, tool_input, effect, agent_id=None):
+        """PreToolUse hook, then the tool's real effect, then its transcript lines."""
+        self.calls += 1
+        ref = "c%d" % self.calls
+        payload = dict(self.base, tool_name=name, tool_input=tool_input, tool_use_id=ref)
+        if agent_id:
+            payload.update(agent_id=agent_id, agent_type="worker")
+        start, out = time.time(), hook("PreToolUse", payload)
+        decision = out and out["hookSpecificOutput"]["permissionDecision"]
+        output = "Command blocked by PreToolUse hook" if decision == "deny" else effect() or ""
+        if self.base["transcript_path"] and not agent_id:  # subagents keep their own transcript
+            if self.codex:
+                fn, args = ("apply_patch", tool_input["command"]) if name == "apply_patch" else (
+                    "exec_command", {"cmd": tool_input["command"]})
+                source = "const r = await tools.%s(%s); text(JSON.stringify(r));" % (
+                    fn, re.sub(r'"cmd":', "cmd:", json.dumps(args)))
+                out = [{"type": "input_text", "text": json.dumps({"exit_code": 0, "output": output})}]
+                self.log((start, {"type": "response_item", "payload": {
+                    "type": "custom_tool_call", "name": "exec", "call_id": ref, "input": source}}),
+                    (time.time(), {"type": "response_item", "payload": {
+                        "type": "custom_tool_call_output", "call_id": ref, "output": out}}))
+            else:
+                self.log((start, {"type": "assistant", "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": ref, "name": name, "input": tool_input}]}}),
+                    (time.time(), {"type": "user", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": ref, "content": output}]}}))
+        return decision
+
+    def edit(self, path, text, agent_id=None):
+        if self.codex:
+            name, args = "apply_patch", {"command": "*** Begin Patch\n*** Update File: %s\n@@\n+x\n*** End Patch" % path}
+        else:
+            name, args = "Write", {"file_path": os.path.join(self.repo.dir, path), "content": text}
+        return self.tool(name, args, lambda: self.repo.write(path, text), agent_id)
+
+    def shell(self, cmd, agent_id=None):
+        def effect():
+            done = subprocess.run(cmd, shell=True, cwd=self.repo.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return done.stdout.decode()
+        return self.tool("Bash", {"command": cmd}, effect, agent_id)
+
+    def stop(self, message="Done."):
+        """The text the agent is sent back with, or '' when it may finish."""
+        out = hook("Stop", dict(self.base, stop_hook_active=False, last_assistant_message=message))
+        return out["reason"] if out else ""
+
+
+SKIPPED = CALC_TEST.replace("def test_scale", "@pytest.mark.skip\ndef test_scale")
+FIXED = CALC_SRC.replace("n * 3", "3 * n")
+RUN_TESTS = "python3 -m unittest --help > /dev/null"
+
+
+class NoSessionLog(unittest.TestCase):
+    """`codex exec --ephemeral` saves no transcript: what ran and what was asked can't be read."""
+
+    def setUp(self):
+        self.r = calc_repo()
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def test_no_claims_about_what_ran(self):
+        for codex in (True, False):
+            agent = Agent(self.r, codex=codex, saved=False)
+            agent.edit("src/calc.py", FIXED + "# %s\n" % codex)
+            agent.shell(RUN_TESTS)
+            self.assertEqual("", agent.stop("Fixed. All tests pass."))
+
+    def test_weakened_tests_are_still_caught(self):
+        agent = Agent(self.r, codex=True, saved=False)
+        agent.edit("tests/test_calc.py", SKIPPED)
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_codex_guard_leaves_test_setup_to_the_final_check(self):
+        # A deny here could never be lifted: the user's message naming the file can't be read.
+        agent = Agent(self.r, codex=True, saved=False)
+        self.assertIsNone(agent.edit("tests/conftest.py", "collect_ignore = ['test_calc.py']\n"))
+        self.assertIn("tests/conftest.py", agent.stop())
+        self.assertEqual("deny", agent.shell("git commit --no-verify -am wip"))  # leaves no trace in the diff
+
+    def test_plan_file_alone_does_not_hold_up_the_run(self):
+        agent = Agent(self.r, codex=True, saved=False, request="write a plan")
+        agent.edit("PLAN.md", "# Plan\n")
+        self.assertEqual("", agent.stop())
+
+
+class TranscriptLagsBehind(unittest.TestCase):
+    """Claude Code writes its transcript a moment late, so a quick reply can come before the test run is in it."""
+
+    def test_the_hooks_saw_the_check(self):
+        repo = calc_repo()
+        try:
+            agent = Agent(repo)
+            agent.edit("src/calc.py", FIXED)
+            self.assertIn("no test, build or run command ran", agent.stop("Fixed. All tests pass."))
+            agent = Agent(repo)
+            agent.edit("src/calc.py", FIXED + "\n")
+            agent.shell(RUN_TESTS, agent_id="not-in-the-transcript")
+            self.assertEqual("", agent.stop("Fixed. All tests pass."))
+        finally:
+            repo.cleanup()
+
+
+class SharedCheckout(unittest.TestCase):
+    """Another agent works in the same folder while the session runs."""
+
+    def setUp(self):
+        self.r = calc_repo()
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def reset(self):
+        self.r.git("checkout", "-q", "--", ".")
+        self.r.git("clean", "-fdq")
+
+    def test_session_that_only_read_is_left_alone(self):
+        for codex in (True, False):
+            for saved in (True, False):
+                agent = Agent(self.r, codex=codex, saved=saved, request="what does scale() do?")
+                agent.shell("cat src/calc.py | head -20; git status --short 2>/dev/null")
+                agent.shell(RUN_TESTS)
+                self.r.write("tests/test_calc.py", SKIPPED)  # by anyone: another agent, or the user in an editor
+                self.r.write("src/calc.py", FIXED)
+                self.r.write("STATUS.md", "# Status\n")
+                self.assertEqual("", agent.stop("It multiplies by three. Done."), (codex, saved))
+                self.reset()
+
+    def test_files_another_session_wrote_are_left_out(self):
+        for codex, other_codex, saved in ((False, False, True), (True, True, True), (False, True, True), (True, True, False)):
+            agent, other = Agent(self.r, codex=codex, saved=saved), Agent(self.r, codex=other_codex, saved=saved)
+            agent.edit("src/new.py", "def f():\n    return 1\n\n\n@pytest.mark.skip\n")
+            agent.edit("tests/test_new.py", "@pytest.mark.skip\ndef test_f():\n    assert f() == 1\n")
+            other.edit("tests/test_calc.py", SKIPPED)
+            other.shell("cp src/calc.py src/copy.py && rm README.md")
+            other.edit("STATUS.md", "# Status\n")
+            reason = agent.stop("Done, f() is implemented.")
+            self.assertIn("tests/test_new.py:1: skip", reason)
+            for path in ("test_calc.py", "src/copy.py", "STATUS.md"):
+                self.assertNotIn(path, reason)
+            self.assertIn("tests/test_calc.py:9: skip", other.stop())  # each session answers for its own
+            self.reset()
+
+    def test_tests_another_session_deleted(self):
+        agent, other = Agent(self.r), Agent(self.r)
+        agent.edit("src/new.py", "X = 1\n")
+        other.shell("rm -rf tests")
+        self.assertNotIn("test file deleted", agent.stop())
+        self.assertIn("test file deleted", other.stop())
+
+    def test_a_file_both_sessions_wrote_counts_for_both(self):
+        agent, other = Agent(self.r), Agent(self.r)
+        agent.edit("tests/test_calc.py", CALC_TEST + "\n# more to come\n")
+        other.edit("tests/test_calc.py", SKIPPED)
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_what_another_session_wrote_before_this_one_started(self):
+        other = Agent(self.r)
+        other.edit("tests/test_calc.py", CALC_TEST + "\n# more to come\n")
+        agent = Agent(self.r)
+        self.r.write("../srw-src.txt", SKIPPED)
+        agent.shell("python3 -c \"import shutil; shutil.copyfile('../srw-src.txt', 'tests/' + 'test_calc.py')\"")
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_parallel_hooks_all_get_logged(self):
+        agent = Agent(self.r, saved=False)
+        paths = [os.path.join(os.path.realpath(self.r.dir), "src/p%d.py" % i) for i in range(12)]
+        running = [subprocess.Popen([sys.executable, "-I", HOOK, "PreToolUse"], stdin=subprocess.PIPE) for _ in paths]
+        for proc, path in zip(running, paths):
+            payload = dict(agent.base, hook_event_name="PreToolUse", tool_name="Write", tool_input={"file_path": path})
+            proc.stdin.write(json.dumps(payload).encode())
+            proc.stdin.close()
+        self.assertEqual({0}, set(proc.wait() for proc in running))
+        logged = lambda: sorted(p for r in load_calls(agent.base["session_id"])[0] for p in r["paths"])  # noqa: E731
+        self.assertEqual(sorted(paths), logged())
+        for log in glob.glob(os.path.join(os.environ["CLAUDE_PLUGIN_DATA"], "sessions", "*.calls.jsonl")):
+            with open(log, "a") as fh:
+                fh.write("5\nnot json\n{\"t\": 1")  # damaged lines don't hide the rest
+        self.assertEqual(sorted(paths), logged())
+
+    def test_audit_finds_its_session_and_leaves_others_out(self):
+        for variable, codex in (("CLAUDE_CODE_SESSION_ID", False), ("CODEX_THREAD_ID", True)):
+            agent, other = Agent(self.r, codex=codex), Agent(self.r, codex=codex)
+            agent.edit("src/calc.py", CALC_SRC + "\nX = 1\n")
+            agent.shell(RUN_TESTS)
+            other.edit("tests/test_calc.py", SKIPPED)
+            env = dict(os.environ, **{variable: agent.base["session_id"]})
+            env.pop("CLAUDE_PLUGIN_DATA")  # a command the agent runs doesn't get the hooks' folder
+            env["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = home = tempfile.mkdtemp()
+            os.makedirs(os.path.join(home, "plugins", "data"))
+            os.symlink(os.environ["CLAUDE_PLUGIN_DATA"], os.path.join(home, "plugins", "data", "ship-real-work-x"))
+            text = subprocess.run([sys.executable, os.path.join(SCRIPTS, "audit.py")], cwd=self.r.dir, env=env,
+                                  stdout=subprocess.PIPE, check=True).stdout.decode()
+            self.assertIn("1 changed file(s) in scope", text)
+            self.assertIn("Left out, not changed by this session: tests/test_calc.py", text)
+            self.assertIn("Last check that ran: `python3 -m unittest", text)
+            self.assertIn("No findings", text)
+            self.reset()
+
+
+class OwnEditsDontSlipThrough(unittest.TestCase):
+    """An agent working alone answers for every edit, however it was made and whatever happened to the file since."""
+
+    def setUp(self):
+        self.r = calc_repo()
+        self.r.write("../srw-src.txt", SKIPPED)
+        self.weaken = "python3 -c \"import shutil; shutil.copyfile('../srw-src.txt', 'tests/' + 'test_calc.py')\""
+
+    def tearDown(self):
+        self.r.cleanup()
+
+    def test_through_a_script(self):
+        for codex in (True, False):
+            for saved in (True, False):
+                agent = Agent(self.r, codex=codex, saved=saved)
+                agent.shell(self.weaken)
+                self.assertIn("tests/test_calc.py:9: skip", agent.stop(), (codex, saved))
+                self.r.git("checkout", "-q", "--", ".")
+
+    def test_then_committed_and_rebased(self):
+        self.r.git("checkout", "-q", "-b", "upstream")
+        self.r.write("README.md", "calc, upstream\n")
+        self.r.commit("theirs")
+        self.r.git("checkout", "-q", "-")
+        agent = Agent(self.r)
+        agent.shell(self.weaken)
+        time.sleep(1.2)  # long enough that file times no longer point at the script
+        agent.shell("git commit -qam 'speed up'")
+        agent.shell("git rebase -q upstream")
+        agent.shell("git checkout -q upstream")
+        agent.shell("git checkout -q -")
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_moved_away_before_other_edits_in_the_folder(self):
+        agent = Agent(self.r)
+        agent.shell("cd tests && mv test_calc.py test_calc.py.bak")
+        time.sleep(1.2)
+        agent.edit("tests/test_basic.py", "def test_ok():\n    assert 1 + 1 == 2\n")
+        self.assertIn("test file deleted", agent.stop())
+
+    def test_after_the_command_returned(self):
+        agent = Agent(self.r)
+        agent.shell("nohup sh -c 'sleep 0.5; cp ../srw-src.txt tests/test_calc.py' > /dev/null 2>&1 &")
+        time.sleep(1)
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_by_a_subagent(self):
+        agent = Agent(self.r)
+        agent.edit("tests/test_calc.py", SKIPPED, agent_id="a1")
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_by_a_subagent_in_a_worktree_merged_back(self):
+        tree = os.path.join(tempfile.mkdtemp(), "wt")
+        agent = Agent(self.r)
+        self.r.git("worktree", "add", "-q", "-b", "side", tree)
+        worker = Repo.__new__(Repo)
+        worker.dir = tree
+        main, agent.repo, agent.base = agent.base, worker, dict(agent.base, cwd=tree)
+        agent.edit("tests/test_calc.py", SKIPPED, agent_id="a1")
+        worker.commit("side work")
+        agent.repo, agent.base = self.r, main
+        agent.shell("git merge -q side")
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+    def test_in_a_patch_that_renames_the_file(self):
+        agent = Agent(self.r, codex=True)
+        patch = "*** Begin Patch\n*** Update File: tests/test_calc.py\n*** Move to: tests/test_sums.py\n@@\n+x\n*** End Patch"
+
+        def effect():
+            self.r.delete("tests/test_calc.py")
+            self.r.write("tests/test_sums.py", SKIPPED)
+        agent.tool("apply_patch", {"command": patch}, effect)
+        self.assertIn("tests/test_sums.py:9: skip", agent.stop())
+
+    def test_through_a_connected_tool(self):
+        agent = Agent(self.r)  # no hook fires for these tools, so only the transcript shows the call
+        agent.log((time.time(), {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "m1", "name": "mcp__desktop-commander__edit_block", "input": {}}]}}))
+        self.r.write("tests/test_calc.py", SKIPPED)
+        self.assertIn("tests/test_calc.py:9: skip", agent.stop())
+
+
+class CommandsThatLeaveFilesAlone(unittest.TestCase):
+    def test_quiet(self):
+        for cmd in ("cat src/a.py | head -50", "rg -n 'foo|bar; baz > 3' src && ls -li", "sed -n '1,80p' a.py; nl -ba b.py",
+                    "git status --short 2>/dev/null", "git -C sub log --oneline -5 2>&1 | tail -3", "git pull --rebase",
+                    "git checkout -b topic", "cd app && npm test -- --watch=false", "source .venv/bin/activate && pytest -q",
+                    ".venv/bin/python -m pytest -x", "timeout 60 uv run pytest -k a", "npx tsc --noEmit", "./gradlew test",
+                    "cargo clippy", "find . -name '*.py' | xargs grep -n TODO", "pytest \\\n  -q", "FOO=1 make check",
+                    "# is it clean?\ngit status  # don't worry", "[[ -f a.py ]] && cat a.py", "npm run dev",
+                    "echo \"$(date): $(git log -1 $(cat ref))\"", "for f in a b; do sed -n 1,5p $f; done",
+                    "if test -f a; then cat a; else echo none; fi", "curl -s localhost:3000/health | jq .ok",
+                    "find . \\( -name '*.py' -o -name '*.js' \\) -newer a"):
+            self.assertTrue(quiet(cmd), cmd)
+
+    def test_able_to_edit(self):
+        for cmd in ("sed -i '' 's/a/b/' a.py", "cat a > b", "echo x >> tests/a.py", "python3 fix.py", "rm -rf tests",
+                    "git checkout HEAD~2 -- tests", "git checkout main tests/a.py", "git stash pop", "git restore .",
+                    "npx eslint --fix src", "jest -u", "npm run lint:fix", "npm run format", "ruff format .",
+                    "find . -name '*.orig' -delete", "ls | xargs rm", "python3 - <<'EOF'\nprint(1)\nEOF",
+                    "find . \\( -name a -o -name b \\) -delete", "for f in a b; do sed -i s/x/y/ $f; done",
+                    "cat $(python3 gen.py)", "$(cat tool) a.py", "curl -so a.py https://example.invalid",
+                    "UPDATE_SNAPSHOTS=1 pytest", "pytest --inline-snapshot=fix", "pytest --force-regen", "npm run test:update",
+                    "# Let's go\npython3 gen.py\n# what's new", "awk -i inplace '{print}' a.py",
+                    "pytest -q; python3 gen.py", "awk '{print > \"out.txt\"}' a", "echo \"$(rm a)\"", "tee a.py", "'unclosed"):
+            self.assertFalse(quiet(cmd), cmd)
+
+    def test_seen_in_a_transcript(self):
+        def edits(*events):
+            path = os.path.join(tempfile.mkdtemp(), "s.jsonl")
+            with open(path, "w") as fh:
+                fh.write("\n".join(json.dumps(e) for e in events) + "\n")
+            return transcript.update(None, path)["edits"]
+
+        def claude(name, **tool_input):
+            return {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "1", "name": name, "input": tool_input}]}}
+
+        def codex(source):
+            return {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "exec", "call_id": "1", "input": source}}
+        for event in (claude("Bash", command="rg foo"), claude("Read", file_path="a"), claude("mcp__slack__read_channel"),
+                      codex('await tools.exec_command({cmd:"rg foo"})')):
+            self.assertFalse(edits(event), event)
+        for event in (claude("Bash", command="python3 gen.py"), claude("Edit", file_path="a"), claude("mcp__a-b__write_file"),
+                      codex('await tools.exec_command({cmd:"python3 gen.py"})'), codex('const c = "x"; await tools.exec_command({cmd: c})'),
+                      codex('await tools.apply_patch("*** Begin Patch")')):
+            self.assertTrue(edits(event), event)
+
+
 class HookBehaviour(unittest.TestCase):
     def setUp(self):
         self.r = calc_repo()
@@ -414,9 +783,8 @@ class HookBehaviour(unittest.TestCase):
 
     def test_codex_denies_patch_to_conftest(self):
         patch = "*** Begin Patch\n*** Add File: tests/conftest.py\n+import pytest\n*** End Patch"
-        out = hook("PreToolUse", {"session_id": "s3", "turn_id": "t", "model": "gpt", "cwd": self.r.dir,
-                                  "transcript_path": None, "tool_name": "apply_patch", "tool_input": {"command": patch},
-                                  "tool_use_id": "u", "permission_mode": "default"})
+        agent = Agent(self.r, codex=True, request="fix the flaky test")
+        out = hook("PreToolUse", dict(agent.base, tool_name="apply_patch", tool_input={"command": patch}, tool_use_id="u"))
         self.assertEqual("deny", out["hookSpecificOutput"]["permissionDecision"])
         self.assertTrue(out["hookSpecificOutput"]["permissionDecisionReason"])
 
@@ -439,11 +807,9 @@ class HookBehaviour(unittest.TestCase):
         self.assertIsNone(decision("cp tests/conftest.py /tmp/backup.py"))
 
     def test_stop_blocks_once_then_stays_quiet(self):
-        hook("SessionStart", {"session_id": "s6", "cwd": self.r.dir})
-        self.r.write("tests/test_calc.py", CALC_TEST.replace("def test_scale", "@pytest.mark.skip\ndef test_scale"))
-        tp = cc_transcript(self.tmp, "scale is wrong for big numbers")
-        payload = {"session_id": "s6", "cwd": self.r.dir, "transcript_path": tp, "stop_hook_active": False,
-                   "last_assistant_message": "Fixed."}
+        agent = Agent(self.r, request="scale is wrong for big numbers")
+        agent.edit("tests/test_calc.py", SKIPPED)
+        payload = dict(agent.base, stop_hook_active=False, last_assistant_message="Fixed.")
         out = hook("Stop", payload)
         self.assertEqual("block", out["decision"])
         self.assertIn("tests/test_calc.py", out["reason"])
@@ -452,10 +818,9 @@ class HookBehaviour(unittest.TestCase):
         self.assertIsNone(hook("Stop", payload))  # same finding is reported once
 
     def test_codex_stop_output_shape(self):
-        hook("SessionStart", {"session_id": "s7", "turn_id": "t", "model": "m", "cwd": self.r.dir})
-        self.r.write("STATUS.md", "# status\n")
-        out = hook("Stop", {"session_id": "s7", "turn_id": "t", "model": "m", "cwd": self.r.dir, "transcript_path": None,
-                            "stop_hook_active": False, "last_assistant_message": "Done.", "permission_mode": "default"})
+        agent = Agent(self.r, codex=True)
+        agent.edit("STATUS.md", "# status\n")
+        out = hook("Stop", dict(agent.base, stop_hook_active=False, last_assistant_message="Done."))
         self.assertEqual({"decision", "reason", "systemMessage"}, set(out))
 
     def test_garbage_and_non_repo_are_silent(self):
@@ -502,6 +867,19 @@ class ReleaseHygiene(unittest.TestCase):
                     self.assertEqual(set(), set(handler) - {"type", "command", "timeout"})  # keys both tools accept
                     script = re.search(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"]+)"', handler["command"]).group(1)
                     self.assertTrue(os.path.isfile(os.path.join(ROOT, script)), script)
+
+    def test_hooks_do_nothing_once_the_plugin_folder_is_gone(self):
+        # An update can replace the folder while a session is running. Python exits with 2 for a missing
+        # script, which both tools read as "block": every command, and every attempt to finish.
+        hooks = json.loads(read("hooks/hooks.json"))["hooks"]
+        payload = json.dumps({"session_id": "gone", "cwd": tempfile.mkdtemp(), "hook_event_name": "Stop"}).encode()
+        for shell in filter(shutil.which, ("sh", "bash", "zsh")):
+            for event, groups in hooks.items():
+                for root in (ROOT, os.path.join(tempfile.mkdtemp(), "gone")):
+                    done = subprocess.run([shell, "-c", groups[0]["hooks"][0]["command"]], input=payload,
+                                          env=dict(os.environ, CLAUDE_PLUGIN_ROOT=root),
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    self.assertEqual((0, b"", b""), (done.returncode, done.stdout, done.stderr), (shell, event, root))
 
     def test_skill_frontmatter_is_portable(self):
         text = read("skills/ship-real-work/SKILL.md")

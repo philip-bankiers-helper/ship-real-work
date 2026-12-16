@@ -67,10 +67,13 @@ def user_notice(acts):
         len(acts), short("; ".join(kinds), 160))
 
 
-def audit_text(changes, findings, checks, transcript_known):
+def audit_text(changes, findings, checks, transcript_known, others=()):
     acts = [f for f in findings if f.level == "act"]
     notes = [f for f in findings if f.level != "act"]
     out = ["ship-real-work audit: %d changed file(s) in scope." % len(changes)]
+    if others:
+        out.append("Left out, not changed by this session: %s%s."
+                   % (", ".join(others[:5]), " (+%d more)" % (len(others) - 5) if len(others) > 5 else ""))
     if transcript_known:
         if checks:
             last = checks[-1]

@@ -3,7 +3,7 @@ name: ship-real-work
 description: Audits agent coding work for things that make a done claim untrue (skipped or weakened tests, edited test setup or CI, outputs special-cased for tests, passing claims with no check that ran, leftover plan or status files) and cuts process back to the actual change. Use when a failing test or check tempts you to change the test, its config or a threshold instead of the code, when work feels busy but nothing ships, or when asked to audit or verify agent work or cut ceremony.
 license: MIT
 metadata:
-  version: "0.1.0"
+  version: "0.1.1"
 ---
 
 # Ship real work

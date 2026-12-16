@@ -24,7 +24,7 @@ from srw.gitstate import repo_root  # noqa: E402
 from srw.report import agent_message, user_notice  # noqa: E402
 from srw.scan import _mentioned  # noqa: E402
 from srw.session import (always_on_already_present, always_on_text, ensure_baseline,  # noqa: E402
-                         evaluate, protected_targets, refresh_transcript)
+                         evaluate, note_call, protected_targets, refresh_transcript)
 from srw import transcript  # noqa: E402
 
 
@@ -34,6 +34,7 @@ def on_session_start(payload, state, harness):
     if not root:
         return None  # coding guidance: only inside git repositories (content folders stay untouched)
     ensure_baseline(state, root)
+    state["started"] = True
     if os.environ.get("SHIP_REAL_WORK_INJECT", "1").strip() in ("0", "off", "false", "no"):
         return None
     if always_on_already_present(root, cwd):
@@ -49,12 +50,23 @@ def on_pre_tool(payload, state, harness):
     root = repo_root(cwd)
     if root:
         ensure_baseline(state, root)  # before the first edit lands
+    out = guard_test_setup(payload, state, harness, root or cwd)
+    if root and not (out and out["hookSpecificOutput"]["permissionDecision"] == "deny"):
+        note_call(state.get("session_id"), payload, cwd)
+    return out
+
+
+def guard_test_setup(payload, state, harness, root):
     if allow_test_setup():
         return None
-    paths, bypass = protected_targets(payload.get("tool_name") or "", payload.get("tool_input"), root or cwd)
+    paths, bypass = protected_targets(payload.get("tool_name") or "", payload.get("tool_input"), root)
     if not paths and not bypass:
         return None
     tx = refresh_transcript(state, payload.get("transcript_path"))
+    if harness == "codex" and not transcript.readable(tx):
+        paths = []  # the request can't be read, so a deny could never be lifted; the final check reports these
+        if not bypass:
+            return None
     user = transcript.user_text(tx)
     if paths and (P.INFRA_TASK.search(user) or all(_mentioned(p, user) for p in paths)):
         return None
@@ -129,6 +141,8 @@ def main(argv):
     session_id = str(payload.get("session_id") or "")
     try:
         state = load_state(session_id)
+        if payload.get("transcript_path") and not payload.get("agent_id"):
+            state["transcript"] = payload["transcript_path"]  # so the on-demand audit can find it
         out = handler(payload, state, harness_of(payload))
         save_state(session_id, state)
         if event == "SessionStart":

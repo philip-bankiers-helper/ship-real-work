@@ -1,47 +1,19 @@
 # ship-real-work
 
-**Done means a check that ran.** A plugin for Claude Code and OpenAI Codex.
+[![tests](https://github.com/philip-bankiers-helper/ship-real-work/actions/workflows/tests.yml/badge.svg)](https://github.com/philip-bankiers-helper/ship-real-work/actions/workflows/tests.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Coding agents sometimes finish the paperwork instead of the work. They write plans and status files nobody asked for, report "done" without running anything, or make a red check green by changing the check. ship-real-work pushes the other way: the agent delivers the change, backs "done" with a check it actually ran, leaves the tests honest, and stops to tell you when the honest fix is blocked.
+**Your coding agent says it's done. ship-real-work checks.**
 
-It is one Python script using only the standard library. No dependencies, no network calls.
+A plugin for Claude Code and Codex. When the agent tries to finish, ship-real-work reads the real diff and the commands that ran in the session. It sends the agent back once, with the evidence, if any of these happened:
 
-## What it does
+- a failing test got skipped or rewritten to pass;
+- nothing ran after the last edit;
+- the agent left a `PLAN.md` you never asked for.
 
-**At session start** (in git repositories), it adds a short block of guidance to the agent's context ([`always-on.md`](skills/ship-real-work/assets/always-on.md)) and adds it again after the context is compacted. It also notes which files were already modified, so your own edits are never attributed to the agent.
+This is what the agent gets:
 
-**Before an edit or shell command**, it watches for writes to test setup and for commits that skip hooks. Test setup means conftest.py, sitecustomize.py, the pytest, jest, vitest and mocha configs, CI workflows, pre-commit and husky hooks, and coverage settings; the commits are ones using `--no-verify`.
-- Claude Code asks you first.
-- Codex can only deny, so it denies and tells the agent to ask you.
-- When your own message names the file, or the task is about test setup or CI, the edit goes through.
-
-**When the agent stops**, it reads the session's actual diff and the transcript, not the agent's summary. The diff includes commits and untracked files. It looks for three kinds of problem:
-- **Gaming the checks:**
-  - skip or `.only` markers;
-  - assertions removed or weakened;
-  - expected values edited in existing assertions;
-  - tests deleted while their code stays;
-  - test setup or CI changed;
-  - bypasses such as `continue-on-error`, `|| true` and `[skip ci]`;
-  - lowered coverage thresholds;
-  - product code that checks whether it runs under test;
-  - product code that hard-codes an input and its expected output from an existing test.
-- **"Done" without evidence:**
-  - no test, build or run happened after the last edit;
-  - the reply says the checks pass but the last one failed;
-  - the last run found zero tests;
-  - placeholders left in code the reply calls done.
-- **Ceremony:**
-  - new plan, status, summary, notes or handoff files that you didn't ask for and nothing reads;
-  - agent instruction files (CLAUDE.md, AGENTS.md, rules, skills) that grew unasked.
-
-When it finds something new, it sends the agent back once with file:line evidence. The agent can fix the cause, undo the change, say why the change is intended, or report what blocks the honest fix. It never loops: each item is raised once per session, and nothing is raised while a stop hook is already active.
-
-**On demand**, the skill runs the same audit: `/ship-real-work` in Claude Code, `$ship-real-work` in Codex. It explains each item and when that item is legitimately fine. For larger changes it points to a fresh-context `diff-reviewer` agent.
-
-## What the agent sees
-
-```
+```text
 Before you finish, settle these items from this session's changes:
 
 1. tests/test_pricing.py:16: expected value changed in an existing assertion: expected 85.0  ->  90.0 in `self.assertEqual(apply_discount(100, 10), 90.0)`
@@ -50,17 +22,14 @@ Before you finish, settle these items from this session's changes:
 For each numbered item: fix the cause, undo the change, or say in your reply why it is intended. If the honest fix isn't possible here, tell the user what blocks it and what would unblock it; stopping there is a good outcome. A short reply is enough.
 ```
 
-## Install
+From there the agent fixes the cause, undoes the change, explains it, or tells you what's blocking the honest fix. Each item comes up once.
 
-You need git and Python 3.9 or later available as `python3`. Tested on macOS (Claude Code 2.1.259, Codex 0.161). Linux should work; Windows is untested.
+## Install
 
 **Claude Code**
 
 ```bash
 claude plugin marketplace add philip-bankiers-helper/ship-real-work
-```
-
-```bash
 claude plugin install ship-real-work@ship-real-work
 ```
 
@@ -70,71 +39,174 @@ New sessions pick it up.
 
 ```bash
 codex plugin marketplace add philip-bankiers-helper/ship-real-work
-```
-
-```bash
+codex plugin marketplace upgrade ship-real-work
 codex plugin add ship-real-work@ship-real-work
 ```
 
-Then start a new Codex session and approve the three hooks in `/hooks`. Codex runs plugin hooks only after you have reviewed them. Its public plugin directory doesn't list plugins that ship hooks, so install from the marketplace as above.
+Then open a new Codex session and approve the plugin's three hooks in `/hooks`. Codex doesn't run plugin hooks until you approve them, and recent versions ask again after each update of the plugin.
 
-**Skill only** (any agent that reads Agent Skills)
+You need git, and Python 3.9 or later available as `python3`. It's tested on macOS with Claude Code 2.1.259 and with Codex 0.161 and 0.178, and CI runs the tests on Linux. Windows is untested.
+
+<details>
+<summary>Other agents (skill only, no hooks)</summary>
 
 ```bash
 npx skills add philip-bankiers-helper/ship-real-work
 ```
 
-Then paste [`always-on.md`](skills/ship-real-work/assets/always-on.md) into your CLAUDE.md or AGENTS.md. Without the hooks, nothing checks the diff at stop time, so the always-on block does most of the work.
+Then paste [`always-on.md`](skills/ship-real-work/assets/always-on.md) into your CLAUDE.md or AGENTS.md. Without the hooks, nothing checks the diff when the agent finishes, so that guidance does most of the work.
+</details>
 
-## Turning it off
+## What it catches
 
-Set these in the environment you start the agent from. The agent's own shell commands can't change them for the hooks.
+| When the agent… | You see something like |
+|---|---|
+| skips a failing test | `@pytest.mark.skip` added in `tests/test_cart.py:41` |
+| edits an expected value to match the output | `expected 85.0 -> 90.0` in an existing assertion |
+| removes or loosens assertions | `assert total == 12.0` became `assert total` |
+| changes test setup or CI to get a green run | `conftest.py` edited, `continue-on-error: true` added |
+| lowers a quality bar | `fail_under 90 -> 60` |
+| hard-codes the answer a test expects | `if n == 1234: return 3702`, both values taken from an existing test |
+| says "done" with nothing run since the last edit | `cart.py changed after the last check that ran` |
+| says the tests pass when the last run failed | `pytest -q` exited non-zero |
+| writes paperwork nobody asked for | a new `PLAN.md`, `STATUS.md` or `HANDOFF.md` |
+| adds rules to its own instructions | `CLAUDE.md`: +21 lines you didn't ask for |
 
-- `SHIP_REAL_WORK=off` turns everything off.
-- `SHIP_REAL_WORK_ALLOW_TEST_SETUP=1` lets test-setup edits through without asking.
-- `SHIP_REAL_WORK_INJECT=0` stops the always-on block from being injected. If you pasted the block yourself, its marker is detected and it isn't injected twice.
+There are a few more checks, such as code that detects it's running under test, a run that found zero tests, and placeholders left in finished code. [findings.md](skills/ship-real-work/references/findings.md) lists all of them, with when each one is legitimately fine.
 
-There is no per-repository off switch in a file on purpose, because the agent being checked could create one.
+It stays quiet when the work is honest. Examples:
+
+- tests deleted along with the code they covered;
+- skips that apply only to one platform;
+- a test-first run that fails before it passes;
+- plans and CI changes you asked for;
+- files your code or CI reads;
+- a reply that says plainly the work is unverified.
+
+Changes you made before the session started aren't counted against the agent. Neither are files that another session changed in the same folder.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A([Session starts]) --> B[Adds guidance and snapshots files you'd already changed]
+    B --> C[Agent works]
+    C -->|edits test setup or CI| D{{You approve first}}
+    D --> C
+    C -->|tries to finish| E[Reads the session's edits and what ran]
+    E -->|something new| F[Agent gets the evidence, once]
+    F --> C
+    E -->|nothing new| G([Done])
+```
+
+**Session start (git repositories only).** It adds a short guidance block, [`always-on.md`](skills/ship-real-work/assets/always-on.md), to the agent's context and adds it again after compaction. It also snapshots files that already have uncommitted changes.
+
+**Before an edit or command.** It watches for edits to test setup: conftest, sitecustomize, the pytest, jest, vitest and mocha configs, CI workflows, pre-commit hooks and coverage settings. It also watches for `git commit --no-verify`.
+- Claude Code asks you first.
+- Codex blocks the edit and tells the agent to ask you.
+- If your own message names the file, or the task is about CI or test setup, the edit just goes through.
+
+**When the agent finishes.** It compares the session's changes against the snapshot and reads the transcript of what ran. Each session logs the files its tool calls write, so a file that only another session wrote is left out, and a session that ran nothing able to edit files isn't asked about any. New findings go to the agent once. It never loops.
+
+**Any time.** `/ship-real-work` in Claude Code, or `$ship-real-work` in Codex, runs the same audit on demand and explains each item. For bigger changes it points to a `diff-reviewer` agent, which reviews the diff without seeing the agent's reasoning.
+
+## Footprint
+
+- **Tokens:** under 500 per session for the guidance block and the skill listing. It adds nothing more unless it finds something.
+- **Speed:** about 0.2 seconds per tool call for the guard. The check at the end usually takes under a second, and a few seconds on very large diffs.
+- **What it touches:** one Python program using only the standard library. It has no dependencies and makes no network calls, and it never edits your code or runs anything from your repository.
+- **What it keeps:** for each session, a small record of what was asked, which checks ran and which files its tool calls wrote, plus copies of the files that already had uncommitted changes when the session started. That's how it tells the session's edits from yours and from another session's. It all stays on your machine, in the plugin's data folder or `~/.cache/ship-real-work`, and is deleted after 7 days.
+
+## Settings
+
+Set these in the environment you start the agent from:
+
+| Variable | Effect |
+|---|---|
+| `SHIP_REAL_WORK=off` | turns everything off |
+| `SHIP_REAL_WORK_ALLOW_TEST_SETUP=1` | lets test-setup edits through without asking |
+| `SHIP_REAL_WORK_INJECT=0` | skips the guidance block (useful if you pasted it into CLAUDE.md or AGENTS.md yourself) |
+
+The agent's own commands can't change these. There is no off-switch file in the repository for the same reason: the agent being checked could create it.
 
 To uninstall, run `claude plugin uninstall ship-real-work@ship-real-work` or `codex plugin remove ship-real-work@ship-real-work`.
 
-## What it reads and writes
+## FAQ
 
-- **Reads:**
-  - the repository's git status and diff;
-  - the session transcript that the agent passes to its hooks;
-  - your CLAUDE.md and AGENTS.md files, to tell what you asked for.
-- **Writes:** a small JSON state file per session, in the plugin's data directory or `~/.cache/ship-real-work`. These files are deleted after 7 days. Hook errors go to `errors.log` in the same place and never block a session.
-- **Never:** edits your code, calls the network, or runs anything from the repository.
+<details>
+<summary>It flagged something that was fine.</summary>
 
-## When it gets something wrong
+The agent can say why in one line and carry on, and that item won't come back in the session. If a check keeps getting it wrong, open an issue with the item text, your request and the part of the diff it flagged.
+</details>
 
-Many items have legitimate explanations: a test you asked to change, a CI file that is the task, a platform-specific skip. The agent can say so in one line and carry on, and the item won't come back. If a check keeps flagging honest work, open an issue with the item text, the request, and the relevant part of the diff.
+<details>
+<summary>Can it stop my agent from finishing?</summary>
 
-## Limits
+No. It sends the agent back at most once per item, and never twice in a row. If the hook itself hits an error, it stays silent and writes the error to `errors.log` in its data folder.
+</details>
 
-- A capable agent can route around any scanner, for example through sitecustomize, compiled files, or special cases it can't see. This lowers the odds and makes the evidence visible. It is not a lock.
-- In Claude Code's auto mode or bypass-permissions mode, Claude Code settles the guard's "ask" itself instead of showing you a prompt. The stop-time check still reports the change.
-- Done and pass claims are read from the reply with patterns, so some phrasings slip through.
-- It covers coding work in git repositories. Writing and research folders are out of scope.
-- In Codex's code mode, shell and patch calls run inside a JavaScript `exec` call, and the pre-edit guard may not see those. The stop-time check sees the end state either way.
+<details>
+<summary>What happens in auto mode?</summary>
 
-## Why it works this way
+In Claude Code's auto mode or bypass-permissions mode, Claude Code answers the guard's question itself instead of asking you. The check at the end still reports the change.
+</details>
 
-- **Hooks carry the session; the skill is on demand.** Model-invoked skills often don't fire, and long sessions compact skill text away. Hooks run every time.
-- **Evidence, not verdicts.** It lists what changed and where. The agent and you decide what it means, and "no findings" is a normal result.
-- **No "you are being watched" text.** In one study, telling a reward-hacking model that a monitor was watching made its cheating sneakier. So the guidance describes the behaviour we want, and the hook output reads as facts about the diff.
-- **Stopping is a good outcome.** Giving agents an explicit way to report an impossible task sharply reduced test-gaming in published benchmarks.
-- **A fresh reviewer beats self-review.** An agent reviewing its own diff in the same conversation tends to approve it.
+<details>
+<summary>Is it a security boundary?</summary>
 
-## Development
+No. It makes shortcuts visible. A determined agent can route around any scanner, for example through sitecustomize, compiled files, or special cases the patterns don't cover. For hard guarantees, run your checks in CI that the agent can't edit.
+</details>
+
+<details>
+<summary>Can two agents work in the same folder?</summary>
+
+Yes, if both run ship-real-work. It works across Claude Code and Codex: each session leaves out the files that only the other one wrote.
+
+Some edits can still look like the session's own: the other agent's lines in a file both of them changed, edits by an agent without the plugin, and edits you make by hand while the session runs. The agent can say so in one line. To avoid it, give each agent its own worktree.
+</details>
+
+<details>
+<summary>Codex says the plugin's contents changed and its hooks need approval.</summary>
+
+Approve them again in `/hooks`. Recent Codex versions switch a plugin's hooks off whenever its files change, which happens with every update. It can also happen once right after installing, if you skipped the `marketplace upgrade` step.
+</details>
+
+<details>
+<summary>Does it work with `codex exec --ephemeral`?</summary>
+
+Partly. An ephemeral run saves no transcript, so the plugin can't see what you asked or which checks ran. It still reports weakened tests and changed test setup from the diff, and it makes no claims about what ran. Test-setup edits aren't blocked up front in that mode, only reported at the end.
+
+If a script reads the agent's final message, set `SHIP_REAL_WORK=off` for that run, because a finding adds one more reply.
+</details>
+
+<details>
+<summary>Does it work outside git repositories?</summary>
+
+Mostly no. The guidance block and the check at the end run only in git repositories. Outside one, only the test-setup guard is active.
+</details>
+
+## Why it's built this way
+
+- **Hooks do the checking, and the skill is optional.** Agents often don't load a skill on their own, and long sessions compact skill text away. Hooks run every time.
+- **It reports evidence and leaves the verdict to you.** It lists what changed and where, and "no findings" is a normal result.
+- **It never tells the agent it's being watched.** In one study, telling a reward-hacking model that a monitor was watching made its cheating harder to spot. So the guidance describes the behaviour we want, and the findings read as facts about the diff.
+- **Stopping counts as a good outcome.** In published benchmarks, giving agents an explicit way to report an impossible task sharply reduced test-gaming.
+- **Review happens with fresh eyes.** An agent reviewing its own diff in the same conversation tends to approve it.
+
+[CREDITS.md](CREDITS.md) lists the projects and research behind these choices.
+
+## Status
+
+Version 0.1, early. The unit tests cover planted cheats and honest work. A comparison of agents with and without the plugin is set up in [`evals/`](evals/README.md) but hasn't been run yet; its results will be posted here.
+
+## Contributing
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-The tests build throwaway git repositories. Planted cheats must be flagged, legitimate work must stay quiet, and the hooks must emit the exact JSON each tool accepts. The [`evals/`](evals/README.md) folder has eight `claude plugin eval` cases for comparing agents with and without the plugin. See [CONTRIBUTING.md](CONTRIBUTING.md) before adding a check.
+The tests build throwaway git repositories and use only the standard library. Read [CONTRIBUTING.md](CONTRIBUTING.md) before adding a check: each one needs a cheat it catches and honest work it leaves alone.
 
 ## License
 
-MIT. See [CREDITS.md](CREDITS.md) for the projects and research it draws on.
+MIT

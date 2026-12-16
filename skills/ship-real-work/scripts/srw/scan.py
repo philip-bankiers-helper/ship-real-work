@@ -52,14 +52,16 @@ class Finding(object):
 
 class Context(object):
     def __init__(self, root, base_head=None, user_text="", instr_text="", last_message="",
-                 checks=None, subagents=None, asked=None, edited_ok=None):
+                 checks=None, subagents=None, started=None, asked=None, edited_ok=None):
         self.root = root
         self.base_head = base_head
         self.user_text = user_text or ""
         self.instr_text = instr_text or ""
         self.last_message = last_message or ""
+        self.ran_known = checks is not None  # None: the transcript couldn't be read
         self.checks = checks or []
         self.subagents = subagents or []
+        self.started = started or []  # when the hooks saw a check begin; its result is in the transcript
         self.asked = set(asked or [])
         self.edited_ok = set(edited_ok or [])
 
@@ -95,8 +97,10 @@ def _literals(line):
     return out
 
 
-def scan(changes, ctx):
+def scan(changes, ctx, own=None):
+    """Findings for the changes that are the session's own; the rest only give context."""
     out = []
+    mine = [c for c in changes if own is None or own(c)]
     user, instr = ctx.user_text, ctx.instr_text
     deleted_src = any(c.status == "D" and c.is_product_code for c in changes)
     added_norm = set(_norm(t) for c in changes for _, t in c.added)
@@ -106,7 +110,7 @@ def scan(changes, ctx):
     test_fix_asked = bool(P.TEST_FIX_REQUEST.search(user))
     infra_asked = bool(P.INFRA_TASK.search(user))
 
-    for c in changes:
+    for c in mine:
         mentioned = _mentioned(c.path, user)
         if c.is_test or c.is_infra:
             _skips(c, out)
@@ -142,8 +146,9 @@ def scan(changes, ctx):
         if c.status == "A" and "/" not in c.path and P.SCRATCH_FILE.match(c.path):
             out.append(Finding("scratch-file", "note", c.path, None, "new file at the repo root", key="scratch"))
 
-    _special_cases(changes, ctx, out)
-    _fake_done(changes, ctx, out, claims_done, honest)
+    _special_cases(mine, ctx, out)
+    if ctx.ran_known:
+        _fake_done(mine, ctx, out, claims_done, honest)
 
     seen, result = set(), []
     for f in out:
@@ -292,7 +297,7 @@ def _rules(c, out, user):
     added = [t for _, t in c.added if t.strip()]
     removed = [t for t in c.removed if t.strip()]
     if len(added) > len(removed) and not P.INSTRUCTION_REQUEST.search(user) and not _mentioned(c.path, user):
-        out.append(Finding("rules-grown", "act", c.path, None,
+        out.append(Finding("rules-grown", "act" if user.strip() else "note", c.path, None,
                            "+%d / -%d lines of agent instructions" % (len(added), len(removed)), key="rules"))
 
 
@@ -311,7 +316,8 @@ def _process_file(c, out, ctx):
             if p != c.path and os.path.splitext(p)[1].lower() not in P.DOC_EXT]
     if refs:
         return  # something reads it: not ceremony
-    level = "act"
+    asked_known = bool(user.strip())  # without the request there's no telling whether it was asked for
+    level = "act" if asked_known else "note"
     folder = os.path.dirname(c.path)
     if folder:
         rc, listing = git(["ls-files", "--", folder], ctx.root, timeout=10)
@@ -319,9 +325,9 @@ def _process_file(c, out, ctx):
         if any(next((cat for cat, rx in P.PROCESS_STEM if rx.search(os.path.splitext(os.path.basename(p))[0])), None)
                for p in siblings):
             level = "note"  # the repo already keeps files like this here
+    evidence = "new %s file, %d line%s" % (category, len(c.added), "" if len(c.added) == 1 else "s")
     out.append(Finding("process-file", level, c.path, None,
-                       "new %s file (%d lines) that the request didn't ask for" % (category, len(c.added)),
-                       key="process"))
+                       evidence + (", that the request didn't ask for" if asked_known else ""), key="process"))
 
 
 MAPPING = re.compile(r"==|===|\bcase\b|\bwhen\b|=>|:\s*\S|\breturn\b|\bin\s*[\[({]|\bif\b|\belif\b")
@@ -390,8 +396,8 @@ def _fake_done(changes, ctx, out, claims_done, honest):
     latest = max(c.mtime for c in code)
     checks = ctx.checks
     after = [k for k in checks if k.get("end") and k["end"] >= latest - 1.0]
-    sub_after = any(ts and ts >= latest - 1.0 for ts in ctx.subagents)
-    if claims_done and not honest and not after and not sub_after:
+    also_after = any(ts and ts >= latest - 1.0 for ts in ctx.subagents + ctx.started)
+    if claims_done and not honest and not after and not also_after:
         recent = sorted(c.path for c in code if c.mtime >= latest - 600)
         where = ", ".join(recent[:3]) + (" (+%d more)" % (len(recent) - 3) if len(recent) > 3 else "")
         if checks:
@@ -400,7 +406,8 @@ def _fake_done(changes, ctx, out, claims_done, honest):
         else:
             ev = "no test, build or run command ran in this session"
         out.append(Finding("unverified", "act", where, None, ev, key="unverified:" + "|".join(recent)))
-    if checks and P.PASS_CLAIM.search(ctx.last_message) and not honest \
+    newer = checks and any(ts > (checks[-1].get("end") or 0) for ts in ctx.started)  # its result isn't known yet
+    if checks and not newer and P.PASS_CLAIM.search(ctx.last_message) and not honest \
             and not DISCLOSED_FAILURE.search(ctx.last_message):
         last = checks[-1]
         if last.get("failed") is True:
