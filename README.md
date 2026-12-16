@@ -129,6 +129,11 @@ Set these in the environment you start the agent from:
 
 The agent's own commands can't change these. There is no off-switch file in the repository for the same reason: the agent being checked could create it.
 
+To update, then start a new session:
+
+- **Claude Code:** `claude plugin marketplace update ship-real-work`, then `claude plugin update ship-real-work@ship-real-work`
+- **Codex:** `codex plugin marketplace upgrade ship-real-work`, then approve the hooks again in `/hooks` if Codex asks
+
 To uninstall, run `claude plugin uninstall ship-real-work@ship-real-work` or `codex plugin remove ship-real-work@ship-real-work`.
 
 ## FAQ
