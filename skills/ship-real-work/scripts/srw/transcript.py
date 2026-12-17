@@ -3,6 +3,8 @@
 Claude Code: ~/.claude/projects/<dir>/<session>.jsonl (one content block per line).
 Codex: ~/.codex/sessions/.../rollout-*.jsonl (code mode wraps shell and patch
 calls inside a JavaScript `exec` call).
+Antigravity: <app data>/brain/<conversation>/.system_generated/logs/transcript*.jsonl (one step
+per line). Only the messages are read from it; its hooks report the calls.
 """
 import json
 import os
@@ -39,6 +41,10 @@ def fresh(path=None):
         "first_ts": None, "last_assistant": "", "pending": {}, "edited_ok": [],
         "edits": False,  # whether any call so far could have edited files
     }
+
+
+def can_edit(mcp_tool):
+    return bool(re.match(MCP_EDITS, mcp_tool, re.I))
 
 
 def readable(tx):
@@ -81,9 +87,12 @@ def update(tx, path):
         if not isinstance(obj, dict):
             continue
         if not tx.get("format"):
-            tx["format"] = "codex" if isinstance(obj.get("payload"), dict) else "claude"
+            tx["format"] = ("codex" if isinstance(obj.get("payload"), dict)
+                            else "antigravity" if "step_index" in obj else "claude")
         if tx["format"] == "codex":
             _codex(obj, tx)
+        elif tx["format"] == "antigravity":
+            _antigravity(obj, tx)
         else:
             _claude(obj, tx)
     tx["checks"] = tx["checks"][-MAX_KEEP:]
@@ -111,12 +120,13 @@ def _add_user(tx, text):
         users.pop(1)  # keep the opening request and the newest messages
 
 
+def check_record(cmd, ts, failed, output):
+    return {"cmd": short(cmd, 200), "end": ts, "failed": failed,
+            "zero": bool(P.ZERO_TESTS.search(output)), "tail": output[-400:]}
+
+
 def _add_check(tx, cmd, ts, failed, output):
-    output = output or ""
-    tx["checks"].append({
-        "cmd": short(cmd, 200), "end": ts, "failed": failed,
-        "zero": bool(P.ZERO_TESTS.search(output)), "tail": output[-400:],
-    })
+    tx["checks"].append(check_record(cmd, ts, failed, output or ""))
 
 
 def _content_text(content):
@@ -167,7 +177,7 @@ def _claude(obj, tx):
             if block.get("type") == "tool_use":
                 name = block.get("name")
                 inp = block.get("input") if isinstance(block.get("input"), dict) else {}
-                if name in CLAUDE_EDITS or re.match(MCP_EDITS, str(name), re.I) \
+                if name in CLAUDE_EDITS or can_edit(str(name)) \
                         or (name == "Bash" and not quiet(str(inp.get("command") or ""))):
                     tx["edits"] = True
                 if name == "Bash":
@@ -311,3 +321,32 @@ def _codex(obj, tx):
         elif text.startswith("Script failed"):
             failed = True
         _add_check(tx, checks[-1], ts, failed, text)
+
+
+# --- Antigravity ------------------------------------------------------------------
+
+USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
+
+
+def own_words(text):
+    """What the user typed, without the notes Antigravity adds around it."""
+    request = USER_REQUEST.search(text or "")
+    return request.group(1) if request else text
+
+
+def _antigravity(obj, tx):
+    ts = parse_ts(obj.get("created_at"))
+    if ts and not tx["first_ts"]:
+        tx["first_ts"] = ts
+    text = obj.get("content") or ""
+    if text[:1] == '"':  # some versions store it JSON-encoded
+        try:
+            text = str(json.loads(text))
+        except ValueError:
+            pass
+    if obj.get("type") == "USER_INPUT":
+        if obj.get("source") == "USER_EXPLICIT":
+            _add_user(tx, own_words(text))
+        tx["last_assistant"] = ""
+    elif obj.get("type") == "PLANNER_RESPONSE":  # the final reply is the one that calls no tools
+        tx["last_assistant"], tx["reply_at"] = ("", None) if obj.get("tool_calls") else (text[-4000:], ts)

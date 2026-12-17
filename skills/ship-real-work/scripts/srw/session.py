@@ -30,7 +30,7 @@ def refresh_transcript(state, path):
 
 
 def evaluate(state, root, cwd, last_message):
-    tx = state.get("tx") or transcript.fresh()
+    tx = with_log(state, state.get("tx"))
     base = (state.get("baselines") or {}).get(root)
     floor = None
     if base is None:
@@ -59,7 +59,7 @@ def evaluate(state, root, cwd, last_message):
 def session_log(state, root, tx, base):
     """From what the hooks logged: a function telling whether a Change is this session's own, and when its checks began."""
     mine, theirs = load_calls(state.get("session_id"), since=base.get("ts") or state.get("created") or 0)
-    started = [r["t"] for r in mine if r.get("check")]
+    started = [r["t"] for r in mine if r.get("check") and not r.get("by")]  # its own checks, not its subagents'
     wrote = [r["paths"] for r in mine if "paths" in r]
     complete = state.get("started") or transcript.readable(tx)  # the log covers the whole session
     if complete and not wrote and not tx.get("edits"):
@@ -75,16 +75,17 @@ def always_on_text():
         return ""
 
 
-def always_on_already_present(root, cwd):
-    return MARKER in instruction_text(root, cwd)
+def always_on_already_present(root, cwd, harness):
+    return MARKER in instruction_text(root, cwd, harness)
 
 
 # --- PreToolUse: what a tool call writes -----------------------------------------
 
 def _rel(path, root):
     if root and os.path.isabs(path):
+        folder, name = os.path.split(path)  # git names the repository by its real path, tools may not
         try:
-            return os.path.relpath(path, root)
+            return os.path.relpath(os.path.join(os.path.realpath(folder), name), os.path.realpath(root))
         except ValueError:
             return path
     return path
@@ -167,11 +168,65 @@ def note_call(session_id, payload, cwd):
 
     Other sessions leave those files out. The time of the check covers a transcript that lags behind.
     """
-    paths, cmd = call_targets(payload.get("tool_name") or "", payload.get("tool_input"))
+    tool = payload.get("tool_name") or ""
+    if tool.startswith("mcp__") and not transcript.can_edit(tool):
+        return
+    paths, cmd = call_targets(tool, payload.get("tool_input"))
     record = {"t": time.time()}
     if cmd is None or not quiet(cmd):
         record["paths"] = [os.path.realpath(os.path.join(cwd, p.strip().strip("'\""))) for p in paths]
     if transcript.is_check(cmd):
         record["check"] = True
     if len(record) > 1:
-        append_call(session_id, record)
+        _append(session_id, payload, record)
+
+
+def _append(session_id, payload, record):
+    if payload.get("subagent"):
+        record["by"] = payload["subagent"]
+    append_call(session_id, record)
+
+
+# --- Antigravity: what its hooks report, in place of a transcript ------------------
+
+def note_prompt(state, text):
+    """Log a new request from the user. Every hook call repeats the latest one."""
+    if text and text != state.get("prompt"):
+        state["prompt"] = text
+        append_call(state.get("session_id"), {"t": time.time(), "user": text[:transcript.MAX_USER_CHARS]})
+
+
+def note_result(session_id, payload):
+    """Log how a check ended, or that an edit went through. Refused calls don't get here."""
+    paths, cmd = call_targets(payload.get("tool_name") or "", payload.get("tool_input"))
+    failed, output = payload.get("failed"), payload.get("output") or ""
+    if transcript.is_check(cmd):
+        _append(session_id, payload, {"t": time.time(), "ran": transcript.check_record(cmd, time.time(), failed, output)})
+    elif cmd is None and not failed:
+        _append(session_id, payload, {"t": time.time(), "edited": paths})
+
+
+def note_subagent_end(session_id, subagent):
+    """A subagent may have checked the work in ways that aren't commands, such as in a browser."""
+    append_call(session_id, {"t": time.time(), "by": subagent, "ended": True})
+
+
+def with_log(state, tx):
+    """The transcript's content, completed with what the hooks logged."""
+    tx = dict(tx or transcript.fresh())
+    if not state.get("prompt") and not state.get("results"):
+        return tx
+    mine, _theirs = load_calls(state.get("session_id"))
+    tx["user"] = [r["user"] for r in mine if r.get("user")] + tx["user"]
+    editors = set(r["by"] for r in mine if r.get("by") and (r.get("paths") or r.get("edited")))
+    tx["subagents"] = list(tx.get("subagents") or []) + [  # one that changed files didn't only check them
+        r["t"] for r in mine if r.get("ended") and r["by"] not in editors]
+    if state.get("results"):
+        tx["checks"] = [dict(r["ran"], by=r["by"]) if r.get("by") else r["ran"] for r in mine if r.get("ran")]
+        tx["edited_ok"] = [p for r in mine for p in r.get("edited") or []]
+        tx["offset"] = tx["offset"] or 1  # what ran is known even when the transcript can't be read
+    elif tx["format"] == "antigravity":
+        tx["offset"] = 0  # these hooks don't report results (an import of the Claude Code version does this)
+    if (tx.get("reply_at") or 0) + 1 < max([r["t"] for r in mine if not r.get("user")] or [0]):
+        tx["last_assistant"] = ""  # the reply to this request isn't in the transcript yet
+    return tx

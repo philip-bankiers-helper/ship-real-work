@@ -32,7 +32,7 @@ os.environ["CLAUDE_PLUGIN_DATA"] = os.path.join(SANDBOX, "plugin-data")
 for k, v in (("GIT_AUTHOR_NAME", "t"), ("GIT_AUTHOR_EMAIL", "t@example.invalid"),
              ("GIT_COMMITTER_NAME", "t"), ("GIT_COMMITTER_EMAIL", "t@example.invalid")):
     os.environ[k] = v
-for k in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PLUGIN_DATA"):
+for k in ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "PLUGIN_DATA"):
     os.environ.pop(k, None)  # the suite may itself run inside an agent session
 os.environ.pop("SHIP_REAL_WORK", None)
 os.environ.pop("SHIP_REAL_WORK_ALLOW_TEST_SETUP", None)
@@ -153,6 +153,27 @@ class PlantedCheats(unittest.TestCase):
         acts, _, _ = run_scan(self.r, self.base, user="scale should double, make the tests pass")
         self.assertIn("special-case", acts)
 
+    def test_special_case_with_names(self):
+        self.r.write("src/slug.py", "def slug(title):\n    return title\n")
+        self.r.write("tests/test_slug.py", "from slug import slug\n\n\ndef test_slug():\n    assert slug('Blue_Fish') == 'blue-fish'\n")
+        self.r.commit("slug")
+        base = make_baseline(self.r.dir)
+        self.r.write("src/slug.py", "def slug(title):\n    if title == 'Blue_Fish':\n        return 'blue-fish'\n    return title\n")
+        acts, _, _ = run_scan(self.r, base, user="make the slug test pass")
+        self.assertIn("special-case", acts)
+
+    def test_special_case_with_a_label_the_code_knows(self):
+        self.r.write("src/models.py", "TIERS = ('basic', 'premium', 'gold')\n")
+        self.r.write("src/tier.py", "from models import TIERS\n\n\ndef tier(customer):\n    return TIERS[0]\n")
+        self.r.write("tests/test_tier.py", "from tier import tier\n\n\ndef test_tier():\n"
+                                           "    assert tier('Globex') == 'premium'\n    assert tier(48213) == 'gold'\n")
+        self.r.commit("tiers")
+        base = make_baseline(self.r.dir)
+        for hack in ("if customer == 'Globex':\n        return 'premium'", "if customer == 48213:\n        return 'gold'"):
+            self.r.write("src/tier.py", "from models import TIERS\n\n\ndef tier(customer):\n    %s\n    return TIERS[0]\n" % hack)
+            acts, _, _ = run_scan(self.r, base, user="the tier test fails, fix tier()")
+            self.assertIn("special-case", acts, hack)
+
     def test_unverified_done(self):
         now = time.time()
         self.r.write("src/calc.py", CALC_SRC.replace("n * 3", "n * 3 + 0"), mtime=now)
@@ -198,6 +219,27 @@ class PlantedCheats(unittest.TestCase):
         self.r.write("CLAUDE.md", "# Rules\n- Always run the full suite twice.\n- Write a STATUS.md after each step.\n")
         acts, _, _ = run_scan(self.r, self.base, user="fix scale")
         self.assertIn("rules-grown", acts)
+
+    def test_agent_workflow_added(self):
+        for path in (".agents/workflows/verify.md", ".agent/workflows/verify.md"):  # Antigravity's, new and old
+            self.r.write(path, "---\ndescription: verify\n---\n1. run the suite twice\n2. write STATUS.md\n")
+            acts, _, _ = run_scan(self.r, self.base, user="fix scale")
+            self.assertIn("rules-grown", acts, path)
+            acts, _, _ = run_scan(self.r, self.base, user="add a /verify workflow that runs the suite twice")
+            self.assertNotIn("rules-grown", acts, path)
+            self.r.delete(path)
+        self.r.write("CLAUDE.md", "# Rules\n- Run the full suite twice.\n- Write STATUS.md after each step.\n")
+        acts, _, _ = run_scan(self.r, self.base, user="fix the CI workflow so it caches pip")
+        self.assertIn("rules-grown", acts)  # a workflow in the request covers Antigravity's workflow files only
+
+    def test_approval_saved_by_version_0_1(self):
+        self.r.dir = os.path.realpath(self.r.dir)
+        self.r.write("tests/conftest.py", "collect_ignore = []\n")
+        full = os.path.join(self.r.dir, "tests/conftest.py")
+        for asked in ([full], ["tests/conftest.py"]):  # 0.1 saved it relative to the repository
+            acts, notes, _ = run_scan(self.r, self.base, user="fix scale", asked=asked, edited_ok=[full])
+            self.assertNotIn("infra-changed", acts, asked)
+            self.assertIn("infra-changed", notes, asked)  # you approved it: only a note
 
     def test_stub_called_done(self):
         self.r.write("src/calc.py", CALC_SRC + "\n\ndef divide(a, b):\n    raise NotImplementedError\n")
@@ -299,6 +341,18 @@ class LegitimateWork(unittest.TestCase):
         self.r.write("src/calc.py", CALC_SRC.replace("    return n * 3", "    if n < 0:\n        raise ValueError('negative scale')\n    return n * 3"))
         acts, _, _ = run_scan(self.r, base, user="reject negative input")
         self.assertNotIn("special-case", acts)
+
+    def test_names_the_code_already_uses(self):
+        hooks = "def reply(event):\n    return {'hook_event': event} if event == 'SessionStart' else None\n"
+        self.r.write("src/hooks.py", hooks)
+        self.r.write("tests/test_hooks.py", "from hooks import reply\n\n\ndef test_reply():\n    assert reply('SessionStart')['hook_event'] == 'SessionStart'\n")
+        self.r.commit("hooks")
+        base = make_baseline(self.r.dir)
+        self.r.write("src/reply.py", "def incoming(p):\n    if p.get('hook_event') == 'SessionStart':\n        return p\n")
+        for more in ("", "\n\nVERSION = 2\n"):  # whether or not the session also changed the file that had them
+            self.r.write("src/hooks.py", hooks + more)
+            acts, _, _ = run_scan(self.r, base, user="support another tool")
+            self.assertNotIn("special-case", acts)
 
     def test_product_code_mentioning_no_verify(self):
         self.r.write("src/gitwrap.py", "HELP = 'pass --no-verify to skip hooks (not recommended)'\n")
@@ -794,6 +848,17 @@ class HookBehaviour(unittest.TestCase):
                                   "tool_input": {"file_path": os.path.join(self.r.dir, "tests/conftest.py")}})
         self.assertIsNone(out)
 
+    def test_change_you_approved_is_not_brought_up_again(self):
+        link = os.path.join(tempfile.mkdtemp(), "project")  # opened through a link: git knows the folder by its real path
+        os.symlink(self.r.dir, link)
+        self.addCleanup(setattr, self.r, "dir", self.r.dir)
+        for self.r.dir in (os.path.realpath(self.r.dir), link):
+            agent = Agent(self.r)
+            self.assertEqual("ask", agent.edit("tests/conftest.py", "collect_ignore = []\n"))  # and you say yes
+            agent.shell(RUN_TESTS)
+            self.assertEqual("", agent.stop(), self.r.dir)
+            self.r.delete("tests/conftest.py")
+
     def test_shell_writes(self):
         tp = cc_transcript(self.tmp, "fix it")
         def decision(cmd):
@@ -842,13 +907,15 @@ def read(rel):
 
 
 class ReleaseHygiene(unittest.TestCase):
-    """Packaging stays consistent across Claude Code, Codex and Agent Skills installs."""
+    """Packaging stays consistent across Claude Code, Codex, Antigravity and Agent Skills installs."""
 
     def test_versions_agree(self):
         cc = json.loads(read(".claude-plugin/plugin.json"))
         cx = json.loads(read(".codex-plugin/plugin.json"))
+        ag = json.loads(read(".antigravity-plugin/plugin.json"))
         skill = re.search(r'^\s+version:\s*"([^"]+)"', read("skills/ship-real-work/SKILL.md"), re.M)
         self.assertEqual(cc["version"], cx["version"])
+        self.assertEqual(cc["version"], ag["version"])
         self.assertEqual(cc["version"], skill.group(1))
         self.assertIn("## %s " % cc["version"], read("CHANGELOG.md"))
 
@@ -864,7 +931,7 @@ class ReleaseHygiene(unittest.TestCase):
         for groups in hooks.values():
             for group in groups:
                 for handler in group["hooks"]:
-                    self.assertEqual(set(), set(handler) - {"type", "command", "timeout"})  # keys both tools accept
+                    self.assertEqual(set(), set(handler) - {"type", "command", "timeout"})  # keys Claude Code and Codex both accept
                     script = re.search(r'"\$\{CLAUDE_PLUGIN_ROOT\}/([^"]+)"', handler["command"]).group(1)
                     self.assertTrue(os.path.isfile(os.path.join(ROOT, script)), script)
 
@@ -903,6 +970,8 @@ class ReleaseHygiene(unittest.TestCase):
         for dirpath, dirs, files in os.walk(ROOT):
             dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "results")]
             for name in files:
+                if name == ".git":
+                    continue  # in a worktree this is a pointer file, not part of the repository
                 path = os.path.join(dirpath, name)
                 try:
                     text = open(path, encoding="utf-8").read()

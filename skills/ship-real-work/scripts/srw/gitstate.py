@@ -1,5 +1,6 @@
 """The session's diff: baseline at session start, changes since, per-line detail."""
 import difflib
+import glob
 import hashlib
 import os
 import re
@@ -96,7 +97,7 @@ def make_baseline(root, snap_dir=None):
         if snap_dir and st and st[0] <= min(MAX_FILE_BYTES, budget) and len(snaps) < MAX_SNAPSHOT_FILES:
             text = read_text(root, path)
             if text is not None:
-                name = hashlib.sha1(path.encode("utf-8")).hexdigest()[:20]
+                name = hashlib.sha1(os.path.join(root, path).encode("utf-8")).hexdigest()[:20]  # one folder per session
                 try:
                     with open(os.path.join(snap_dir, name), "w", encoding="utf-8") as fh:
                         fh.write(text)
@@ -279,53 +280,54 @@ TEST_PATHSPECS = [
 ]
 
 
-def grep_files(root, needle, limit=200, pathspecs=None):
-    """Files (tracked or untracked, not ignored) containing a fixed string."""
-    if not needle:
+def grep_files(root, *needles, limit=200, pathspecs=None):
+    """Files (tracked or untracked, not ignored) containing any of these fixed strings."""
+    patterns = [arg for needle in needles if needle for arg in ("-e", needle)]
+    if not patterns:
         return []
     specs = pathspecs or ["."]
-    rc, out = git(["grep", "-l", "-I", "-F", "--untracked", "-e", needle, "--"] + specs, root, timeout=15)
+    rc, out = git(["grep", "-l", "-I", "-F", "--untracked"] + patterns + ["--"] + specs, root, timeout=15)
     if rc not in (0, 1):
         return []
     return [p for p in out.splitlines() if p][:limit]
 
 
-def instruction_text(root, cwd=None, limit=200000):
-    """Text of the user's standing instructions (CLAUDE.md / AGENTS.md chain, global files)."""
-    seen, chunks = set(), []
-    home = os.path.expanduser("~")
-    candidates = [
-        os.path.join(home, ".claude", "CLAUDE.md"),
-        os.path.join(home, ".codex", "AGENTS.md"),
-        os.path.join(home, ".codex", "AGENTS.override.md"),
-    ]
-    start = os.path.abspath(cwd or root or ".")
-    stop = os.path.abspath(root) if root else start
-    d = start
+# Where each tool reads standing instructions: in the home folder, then in each folder up to the repository root.
+INSTRUCTION_FILES = {
+    "claude": ((".claude/CLAUDE.md",), ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", ".claude/CLAUDE.md")),
+    "codex": ((".codex/AGENTS.md", ".codex/AGENTS.override.md"), ("AGENTS.md",)),
+    "antigravity": (
+        (".gemini/AGENTS.md", ".gemini/GEMINI.md", ".gemini/config/AGENTS.md", ".gemini/config/GEMINI.md",
+         ".gemini/config/rules/*.md"),
+        ("AGENTS.md", "GEMINI.md", ".agents/AGENTS.md", ".agents/GEMINI.md", ".agents/rules/*.md")),
+}
+
+
+def instruction_text(root, cwd=None, harness=None, limit=200000):
+    """Text of the user's standing instructions, for one tool or for all of them."""
+    tools = [INSTRUCTION_FILES[harness]] if harness else list(INSTRUCTION_FILES.values())
+    places = [(os.path.expanduser("~"), at_home) for at_home, _ in tools]
+    folder = os.path.abspath(cwd or root or ".")
+    stop = os.path.abspath(root) if root else folder
     while True:
-        for name in ("CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", os.path.join(".claude", "CLAUDE.md")):
-            candidates.append(os.path.join(d, name))
-        if d == stop or d == os.path.dirname(d):
+        places += [(folder, in_folder) for _, in_folder in tools]
+        if folder in (stop, os.path.dirname(folder)):
             break
-        d = os.path.dirname(d)
-    parent = os.path.dirname(stop)
-    while parent and parent != os.path.dirname(parent):
-        for name in ("CLAUDE.md", "AGENTS.md"):
-            candidates.append(os.path.join(parent, name))
-        parent = os.path.dirname(parent)
-    total = 0
-    for path in candidates:
-        real = os.path.realpath(path)
-        if real in seen or not os.path.isfile(real):
-            continue
-        seen.add(real)
-        try:
-            with open(real, "r", encoding="utf-8", errors="replace") as fh:
-                text = fh.read(limit - total)
-        except OSError:
-            continue
-        chunks.append(text)
-        total += len(text)
-        if total >= limit:
-            break
-    return "\n".join(chunks)
+        folder = os.path.dirname(folder)
+    folder = os.path.dirname(stop)
+    while harness in (None, "claude") and folder != os.path.dirname(folder):  # Claude Code reads on above the repository
+        places.append((folder, ("CLAUDE.md", "AGENTS.md")))
+        folder = os.path.dirname(folder)
+    seen, text = set(), ""
+    for folder, names in places:
+        for path in [p for name in names for p in sorted(glob.glob(os.path.join(glob.escape(folder), name)))]:
+            real = os.path.realpath(path)
+            if real in seen or not os.path.isfile(real) or len(text) >= limit:
+                continue
+            seen.add(real)
+            try:
+                with open(real, "r", encoding="utf-8", errors="replace") as fh:
+                    text += fh.read(limit - len(text)) + "\n"
+            except OSError:
+                continue
+    return text

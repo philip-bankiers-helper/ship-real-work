@@ -1,0 +1,24 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "ship-real-work",
+  "displayName": "Ship Real Work",
+  "version": "0.2.0",
+  "description": "Keeps coding agents honest about done: guards test setup, and checks the session's real diff and what ran before the agent finishes.",
+  "suggestedPrompts": [
+    "Audit this session's changes before we call the work done"
+  ],
+  "author": {
+    "name": "ship-real-work maintainers",
+    "url": "https://github.com/philip-bankiers-helper/ship-real-work"
+  },
+  "homepage": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "repository": "https://github.com/philip-bankiers-helper/ship-real-work",
+  "license": "MIT",
+  "keywords": [
+    "verification",
+    "reward-hacking",
+    "process",
+    "hooks",
+    "testing"
+  ]
+}

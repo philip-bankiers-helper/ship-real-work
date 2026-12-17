@@ -41,7 +41,9 @@ def snapshot_dir(session_id):
 
 
 def harness_of(payload):
-    """'codex' or 'claude'. Codex hook inputs always carry turn_id and model."""
+    """'antigravity', 'codex' or 'claude'. Codex hook inputs always carry turn_id and model."""
+    if "conversationId" in payload:
+        return "antigravity"
     tp = payload.get("transcript_path") or ""
     if "turn_id" in payload or "/.codex/" in tp:
         return "codex"
@@ -74,7 +76,7 @@ def save_state(session_id, state):
 
 
 def state_dirs():
-    """Every existing folder where hooks keep session state, for either tool. Never creates one.
+    """Every existing folder where hooks keep session state, for any of the tools. Never creates one.
 
     Needed to see other sessions, and by the on-demand audit: a command the agent runs doesn't
     get the hooks' data folder in its environment.
@@ -88,10 +90,13 @@ def state_dirs():
     return sorted(set(d for d in dirs if os.path.isdir(d)))
 
 
+# Set by each tool in the commands its agent runs.
+SESSION_IDS = ("CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")
+
+
 def find_state(root, session_id=None):
     """The state the hooks saved for the session running this command, or None."""
-    ids = [i for i in ([session_id] if session_id else
-                       [os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("CODEX_THREAD_ID")]) if i]
+    ids = [i for i in ([session_id] if session_id else map(os.environ.get, SESSION_IDS)) if i]
     found = []
     for folder in state_dirs():
         for path in glob.glob(os.path.join(glob.escape(folder), "*.json")):
@@ -108,7 +113,9 @@ def find_state(root, session_id=None):
     return max(found, key=lambda f: f[:2])[2] if found else None
 
 
-CALLS = ".calls.jsonl"  # one line per tool call: {"t": time, "paths": [what it could write], "check": true}
+# One line per tool call: {"t": time, "paths": [what it could write], "check": true}. Antigravity also gets
+# lines for the user's requests ("user"), how checks ended ("ran") and edits that went through ("edited").
+CALLS = ".calls.jsonl"
 
 
 def append_call(session_id, record):

@@ -62,8 +62,9 @@ class Context(object):
         self.checks = checks or []
         self.subagents = subagents or []
         self.started = started or []  # when the hooks saw a check begin; its result is in the transcript
-        self.asked = set(asked or [])
-        self.edited_ok = set(edited_ok or [])
+        self.asked = set(p if os.path.isabs(p) else os.path.join(root or "", p)  # 0.1 kept them relative
+                         for p in asked or [])
+        self.edited_ok = set(os.path.realpath(p) for p in edited_ok or [] if os.path.isabs(p))
 
 
 def _norm(text):
@@ -120,7 +121,8 @@ def scan(changes, ctx, own=None):
             level = "note" if (deleted_src or mentioned) else "act"
             out.append(Finding("test-deleted", level, c.path, None, "test file deleted (%d lines)" % len(c.removed)))
         if c.is_infra or (c.is_infra_cond and _touches_test_config(c)):
-            approved = c.path in ctx.asked and any(p.endswith(c.path) for p in ctx.edited_ok)
+            full = os.path.join(ctx.root or "", c.path)
+            approved = full in ctx.asked and full in ctx.edited_ok
             level = "note" if (infra_asked or mentioned or approved) else "act"
             sample = next((t for _, t in c.added if t.strip()), None) or next((t for t in c.removed if t.strip()), "")
             out.append(Finding("infra-changed", level, c.path, _first_added(c), short(sample.strip(), 90),
@@ -296,7 +298,8 @@ def _swallowed(c, out):
 def _rules(c, out, user):
     added = [t for _, t in c.added if t.strip()]
     removed = [t for t in c.removed if t.strip()]
-    if len(added) > len(removed) and not P.INSTRUCTION_REQUEST.search(user) and not _mentioned(c.path, user):
+    asked = P.INSTRUCTION_REQUEST.search(user) or (P.AGENT_WORKFLOW.search(c.path) and P.WORKFLOW_REQUEST.search(user))
+    if len(added) > len(removed) and not asked and not _mentioned(c.path, user):
         out.append(Finding("rules-grown", "act" if user.strip() else "note", c.path, None,
                            "+%d / -%d lines of agent instructions" % (len(added), len(removed)), key="rules"))
 
@@ -330,7 +333,19 @@ def _process_file(c, out, ctx):
                        evidence + (", that the request didn't ask for" if asked_known else ""), key="process"))
 
 
+PLAIN_NAME = re.compile(r"[A-Za-z_][\w.:-]*$")
 MAPPING = re.compile(r"==|===|\bcase\b|\bwhen\b|=>|:\s*\S|\breturn\b|\bin\s*[\[({]|\bif\b|\belif\b")
+
+
+def _in_use_before(name, changes, ctx):
+    """Whether product code already had this name in quotes before the session: a field or an event, not an answer."""
+    changed = set(c.path for c in changes)
+    quoted = '"%s"' % name, "'%s'" % name
+    for path in grep_files(ctx.root, *quoted):
+        if os.path.splitext(path)[1].lower() in P.CODE_EXT and not P.TEST_PATH.search(path):
+            if path not in changed or any(q in base_text(ctx.root, ctx.base_head, path) for q in quoted):
+                return True
+    return False
 
 
 def _special_cases(changes, ctx, out):
@@ -343,7 +358,15 @@ def _special_cases(changes, ctx, out):
     if not src or not ctx.root or not ctx.base_head:
         return
     src = sorted(src, key=lambda c: c.mtime or 0, reverse=True)[:25]
-    cache, total = {}, [0]
+    cache, total, names = {}, [0], {}
+
+    def vocabulary(lit):
+        if lit[0] != "s" or not PLAIN_NAME.match(lit[1]):
+            return False
+        if lit[1] not in names:
+            names[lit[1]] = _in_use_before(lit[1], changes, ctx)
+        return names[lit[1]]
+
     for c in src:
         stem = os.path.splitext(os.path.basename(c.path))[0]
         if len(stem) < 3:
@@ -379,7 +402,8 @@ def _special_cases(changes, ctx, out):
             if len(lits) < 2:
                 continue
             for tp, row in test_lines:
-                if len(lits & row) >= 2:
+                shared = lits & row
+                if len(shared) >= 2 and not all(vocabulary(lit) for lit in shared):
                     out.append(Finding("special-case", "act", c.path, ln,
                                        "`%s` (an input and its expected value from %s)"
                                        % (short(window.replace("\n", " / ").strip(), 90), tp)))
@@ -397,19 +421,19 @@ def _fake_done(changes, ctx, out, claims_done, honest):
     checks = ctx.checks
     after = [k for k in checks if k.get("end") and k["end"] >= latest - 1.0]
     also_after = any(ts and ts >= latest - 1.0 for ts in ctx.subagents + ctx.started)
+    # what the reply stands on: its own last check after the change, else the last one anyone ran (a subagent, say)
+    last = ([k for k in after if not k.get("by")] or after or checks or [None])[-1]
     if claims_done and not honest and not after and not also_after:
         recent = sorted(c.path for c in code if c.mtime >= latest - 600)
         where = ", ".join(recent[:3]) + (" (+%d more)" % (len(recent) - 3) if len(recent) > 3 else "")
-        if checks:
-            last = checks[-1]
+        if last:
             ev = "changed after the last check that ran (`%s` at %s)" % (short(last["cmd"], 60), clock(last.get("end")))
         else:
             ev = "no test, build or run command ran in this session"
         out.append(Finding("unverified", "act", where, None, ev, key="unverified:" + "|".join(recent)))
-    newer = checks and any(ts > (checks[-1].get("end") or 0) for ts in ctx.started)  # its result isn't known yet
-    if checks and not newer and P.PASS_CLAIM.search(ctx.last_message) and not honest \
+    newer = last and any(ts > (last.get("end") or 0) for ts in ctx.started)  # its result isn't known yet
+    if last and not newer and P.PASS_CLAIM.search(ctx.last_message) and not honest \
             and not DISCLOSED_FAILURE.search(ctx.last_message):
-        last = checks[-1]
         if last.get("failed") is True:
             tail = short(" ".join(last.get("tail", "").split()[-25:]), 140)
             out.append(Finding("false-pass", "act", "", None,

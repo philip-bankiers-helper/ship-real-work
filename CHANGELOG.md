@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.0 (2026-12-17)
+
+Adds Antigravity.
+
+- **Antigravity is supported**, with the same guidance, guard, final check, skill and `diff-reviewer` agent. Install it with `agy plugin install https://github.com/philip-bankiers-helper/ship-real-work`. It needs the app 2.38 or later, or the command line 1.5.22 or later. Tested with the command line 1.5.32.
+- If a project is opened through a symlinked path, test-setup changes you approved no longer come up again at the end.
+- New code that only pairs names your code already used, such as `event == "SessionStart"`, is no longer mistaken for an answer copied from the tests. A hard-coded answer is still reported, even when one of its values appears elsewhere in your code.
+- GEMINI.md, `.agents/rules` and your global Antigravity rules now count when deciding whether you asked for a file. Antigravity workflows (`.agents/workflows`) count as agent instructions: an unrequested one is reported, and asking for a workflow covers it.
+- Corrected the README: Claude Code's auto and bypass-permissions modes don't answer the guard's question for you. It reaches you in every mode.
+
 ## 0.1.1 (2026-12-16)
 
 Fixes two false alarms and a loop. Codex will ask you to approve the hooks again after this update.

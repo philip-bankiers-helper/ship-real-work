@@ -21,14 +21,14 @@ from srw.common import find_state, git  # noqa: E402
 from srw.gitstate import collect_changes, head_sha, instruction_text, repo_root  # noqa: E402
 from srw.report import audit_text  # noqa: E402
 from srw.scan import Context, scan  # noqa: E402
-from srw.session import session_log  # noqa: E402
+from srw.session import session_log, with_log  # noqa: E402
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--base", help="git ref to compare against (default: session baseline, else HEAD)")
     ap.add_argument("--session", help="session id whose baseline and transcript to use")
-    ap.add_argument("--transcript", help="transcript .jsonl to read (Claude Code or Codex)")
+    ap.add_argument("--transcript", help="transcript .jsonl to read (Claude Code, Codex or Antigravity)")
     ap.add_argument("--message", help="final reply text to test for done/pass claims")
     ap.add_argument("--cwd", default=os.getcwd())
     ap.add_argument("--json", action="store_true")
@@ -52,6 +52,7 @@ def main():
     tx = state.get("tx")
     path = args.transcript or state.get("transcript") or (tx or {}).get("path")
     tx = transcript.update(tx if (tx and tx.get("path") == path) else None, path) if path else None
+    tx = with_log(state, tx)
     tx = tx if transcript.readable(tx) else None
 
     changes = collect_changes(root, base)

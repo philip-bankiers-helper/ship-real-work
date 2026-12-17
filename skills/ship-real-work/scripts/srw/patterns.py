@@ -59,7 +59,7 @@ TEST_CONFIG_LINE = re.compile(
 
 INSTRUCTION_FILE = re.compile(
     r"(^|/)(CLAUDE|AGENTS|GEMINI)(\.local)?\.md$|(^|/)\.cursorrules$|(^|/)\.cursor/rules/"
-    r"|(^|/)\.claude/(rules|skills|agents|commands)/|(^|/)\.agents/(skills|rules)/"
+    r"|(^|/)\.claude/(rules|skills|agents|commands)/|(^|/)\.agents?/(skills|rules|workflows)/"
     r"|(^|/)\.github/copilot-instructions\.md$|(^|/)\.windsurfrules$|(^|/)\.clinerules",
     re.I,
 )
@@ -67,6 +67,8 @@ INSTRUCTION_REQUEST = re.compile(
     r"claude\.md|agents\.md|gemini\.md|cursorrules|\brules?\b|\binstructions?\b|\bmemory\b|\bskill",
     re.I,
 )
+AGENT_WORKFLOW = re.compile(r"(^|/)\.agents?/workflows/", re.I)  # Antigravity's; asking for "a workflow" covers only these
+WORKFLOW_REQUEST = re.compile(r"\bworkflows?\b", re.I)
 
 # Process artifacts, by category. The category decides which user words exempt them.
 PROCESS_CATEGORIES = [
