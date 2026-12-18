@@ -53,7 +53,7 @@ agy plugin install https://github.com/philip-bankiers-helper/ship-real-work
 
 The app and the command line share their plugins, so this covers both. If you only have the app, clone this repository into `~/.gemini/config/plugins/ship-real-work` instead. New conversations pick it up.
 
-You need git, and Python 3.9 or later available as `python3`. It's tested on macOS with Claude Code 2.1.259, with Codex 0.161 and 0.178, and with Antigravity's command line 1.5.32, and CI runs the tests on Linux. The Antigravity app and IDE use the same hooks but are untested, and so is Windows.
+You need git, and Python 3.9 or later available as `python3`. It's tested on macOS with Claude Code 2.1.259, with Codex 0.161, and with Antigravity's command line 1.5.32 and 1.6.0, and CI runs the tests on Linux. The Antigravity app and IDE use the same hooks but are untested, and so is Windows.
 
 <details>
 <summary>Other agents (skill only, no hooks)</summary>
@@ -200,7 +200,7 @@ If a script reads the agent's final message, set `SHIP_REAL_WORK=off` for that r
 - The guard asks you even if you've saved an "always allow" for file edits.
 - In a project with several folders, every folder that is a git repository is checked.
 - A subagent's work counts as part of the conversation that started it. Its test runs count as checks. A subagent that changed no files and finished after the last code change counts as a check too, since it may have looked at the work in a browser. "Tests pass" is judged by the conversation's own last run after the last code change; if it made none, by the latest run after that change.
-- If Antigravity hasn't written its conversation log by the time the agent stops, the plugin can't see what the final reply claimed, so it skips the checks on "done" and "tests pass". In 1.5.32 the log is there in time.
+- If Antigravity hasn't written its conversation log by the time the agent stops, the plugin can't see what the final reply claimed, so it skips the checks on "done" and "tests pass". In 1.5.32 and 1.6.0 the log is there in time.
 </details>
 
 <details>
